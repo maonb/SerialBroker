@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#bg)" stroke="#334155" stroke-width="3"/>
+  <!-- Fan-out paths from UART input node to 3 virtual endpoints -->
+  <path d="M 38 64 L 58 64 C 70 64 72 34 88 34" fill="none" stroke="url(#accent)" stroke-width="6" stroke-linecap="round"/>
+  <path d="M 38 64 L 88 64" fill="none" stroke="url(#accent)" stroke-width="6" stroke-linecap="round"/>
+  <path d="M 38 64 L 58 64 C 70 64 72 94 88 94" fill="none" stroke="url(#accent)" stroke-width="6" stroke-linecap="round"/>
+  <!-- Input UART port -->
+  <circle cx="34" cy="64" r="12" fill="#0f172a" stroke="#22d3ee" stroke-width="5"/>
+  <circle cx="34" cy="64" r="4" fill="#22d3ee"/>
+  <!-- Output consumer endpoints -->
+  <circle cx="94" cy="34" r="9" fill="#22d3ee"/>
+  <circle cx="94" cy="64" r="9" fill="#38bdf8"/>
+  <circle cx="94" cy="94" r="9" fill="#22d3ee"/>
+</svg>

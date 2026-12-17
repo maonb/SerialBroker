@@ -1,0 +1,16 @@
+SerialBroker
+Copyright 2026 SerialBroker Contributors
+
+SerialBroker is dual-licensed under either:
+
+  * MIT License (LICENSE-MIT or http://opensource.org/licenses/MIT)
+  * Apache License, Version 2.0 (LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0)
+
+at your option.
+
+Third-Party Licensing Policy:
+  * Dependency licenses are continuously audited via `deny.toml` (`cargo deny check`)
+    to forbid GPL/AGPL/unlicensed crates in the dependency tree.
+  * `serialport` (used transitively via `tokio-serial`) is licensed under MPL-2.0
+    (weak file-level copyleft). Unmodified MPL-2.0 source files remain covered by
+    the Mozilla Public License 2.0 (https://www.mozilla.org/en-US/MPL/2.0/).

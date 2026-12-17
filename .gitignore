@@ -5,3 +5,10 @@
 *.swp
 .env
 /dist
+
+# Agent workflow & planning files (kept local, not for the public repo)
+/.agents/
+/.claude/
+/AGENTS.md
+/CLAUDE.md
+/Plan.md

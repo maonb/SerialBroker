@@ -1,0 +1,28 @@
+name: Feature Request
+description: Suggest an improvement aligned with SerialBroker's local-first architecture
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the **Explicit v1.0 Non-Goals** in `Plan.md` / `CONTRIBUTING.md` before submitting:
+        - No custom Windows kernel drivers (TCP Loopback / Named Pipe + `com0com` only)
+        - No cloud dashboards or non-local (`0.0.0.0`) networking
+        - No full Wireshark / logic-analyzer IDE bloat
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem & Proposed Solution
+      description: Describe the workflow gap and how SerialBroker should solve it.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Alignment Check
+      options:
+        - label: Fits the local-first, zero-footprint, ephemeral-by-default model
+          required: true
+        - label: Can be tested with `MockSerialDriver` without physical hardware
+          required: true

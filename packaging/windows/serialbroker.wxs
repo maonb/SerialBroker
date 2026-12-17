@@ -1,0 +1,71 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="SerialBroker"
+           Manufacturer="SerialBroker Contributors"
+           Version="$(var.Version)"
+           UpgradeCode="7E9C4B12-6A3D-4F81-9E2A-4D5A8B1C9E01"
+           Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of SerialBroker is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="SerialBroker" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+
+      <Component Id="MainDirectory" Guid="A1B2C3D4-E5F6-7890-ABCD-EF1234567890">
+        <CreateFolder />
+        <Environment Id="PATH"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="yes" />
+      </Component>
+
+      <Component Id="CmpBrokerCli" Guid="B2C3D4E5-F6A7-8901-BCDE-F12345678901">
+        <File Id="FilBrokerCli"
+              Source="..\..\target\release\broker-cli.exe"
+              KeyPath="yes" />
+      </Component>
+
+      <Component Id="CmpBrokerTui" Guid="C3D4E5F6-A7B8-9012-CDEF-123456789012">
+        <File Id="FilBrokerTui"
+              Source="..\..\target\release\broker-tui.exe"
+              KeyPath="yes" />
+      </Component>
+
+      <Component Id="CmpBrokerGui" Guid="D4E5F6A7-B8C9-0123-DEF1-234567890123">
+        <File Id="FilBrokerGui"
+              Source="..\..\target\release\broker-gui.exe"
+              KeyPath="yes" />
+      </Component>
+
+      <Component Id="CmpLicenseMit" Guid="E5F6A7B8-C9D0-1234-EF12-345678901234">
+        <File Id="FilLicenseMit"
+              Source="..\..\LICENSE-MIT"
+              KeyPath="yes" />
+      </Component>
+
+      <Component Id="CmpLicenseApache" Guid="F6A7B8C9-D0E1-2345-F123-456789012345">
+        <File Id="FilLicenseApache"
+              Source="..\..\LICENSE-APACHE"
+              KeyPath="yes" />
+      </Component>
+
+      <Component Id="CmpNotice" Guid="A7B8C9D0-E1F2-3456-1234-567890123456">
+        <File Id="FilNotice"
+              Source="..\..\NOTICE"
+              KeyPath="yes" />
+      </Component>
+
+    </ComponentGroup>
+
+    <Feature Id="ProductFeature" Title="SerialBroker" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+
+  </Package>
+</Wix>

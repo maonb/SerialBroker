@@ -1,0 +1,19 @@
+# SerialBroker udev rules for non-root access to common USB-to-UART adapters
+# Install:
+#   sudo cp packaging/linux/99-serialbroker.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# FTDI (FT232 / FT2232 / FT4232)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", MODE="0660", GROUP="dialout", TAG+="uaccess"
+
+# Silicon Labs (CP2102 / CP2104 / CP2105 / CP2108)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", MODE="0660", GROUP="dialout", TAG+="uaccess"
+
+# WCH (CH340 / CH341 / CH9102)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", MODE="0660", GROUP="dialout", TAG+="uaccess"
+
+# Prolific (PL2303)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="067b", MODE="0660", GROUP="dialout", TAG+="uaccess"
+
+# Standard USB CDC-ACM devices (e.g. STM32 / RP2040 / ESP32-S3 / Arduino)
+KERNEL=="ttyACM[0-9]*", SUBSYSTEM=="tty", MODE="0660", GROUP="dialout", TAG+="uaccess"

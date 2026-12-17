@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev musl-tools pkg-config
+
+      - name: Install stable Rust with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build .deb package
+        run: bash packaging/linux/build-deb.sh
+
+      - name: Build static musl broker-cli
+        run: cargo build --release --target x86_64-unknown-linux-musl -p broker-cli
+
+      - name: Package static musl broker-cli tarball
+        run: |
+          mkdir -p dist
+          STAGING="serialbroker-cli-${{ github.ref_name }}-x86_64-linux-musl"
+          mkdir -p "${STAGING}"
+          cp target/x86_64-unknown-linux-musl/release/broker-cli "${STAGING}/"
+          cp LICENSE-MIT "${STAGING}/"
+          cp LICENSE-APACHE "${STAGING}/"
+          cp NOTICE "${STAGING}/"
+          cp packaging/linux/99-serialbroker.rules "${STAGING}/"
+          tar -czf "dist/serialbroker-cli-${{ github.ref_name }}-x86_64-linux-musl.tar.gz" -C . "${STAGING}"
+          rm -rf "${STAGING}"
+
+      - name: Package standard Linux bundle
+        run: |
+          STAGING="serialbroker-${{ github.ref_name }}-x86_64-linux"
+          mkdir -p "${STAGING}"
+          cp target/release/broker-cli "${STAGING}/"
+          cp target/release/broker-tui "${STAGING}/"
+          cp target/release/broker-gui "${STAGING}/"
+          cp packaging/linux/99-serialbroker.rules "${STAGING}/"
+          cp packaging/linux/serialbroker.desktop "${STAGING}/"
+          cp packaging/linux/serialbroker.svg "${STAGING}/"
+          cp LICENSE-MIT "${STAGING}/"
+          cp LICENSE-APACHE "${STAGING}/"
+          cp NOTICE "${STAGING}/"
+          tar -czf "dist/serialbroker-${{ github.ref_name }}-x86_64-linux.tar.gz" -C . "${STAGING}"
+          rm -rf "${STAGING}"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust with targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS universal binaries
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: bash packaging/macos/build-universal.sh
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release -p broker-cli -p broker-tui -p broker-gui
+
+      - name: Package zip
+        shell: bash
+        run: |
+          mkdir -p dist
+          STAGING="serialbroker-${{ github.ref_name }}-x86_64-windows"
+          mkdir -p "${STAGING}"
+          cp target/release/broker-cli.exe "${STAGING}/"
+          cp target/release/broker-tui.exe "${STAGING}/"
+          cp target/release/broker-gui.exe "${STAGING}/"
+          cp LICENSE-MIT "${STAGING}/"
+          cp LICENSE-APACHE "${STAGING}/"
+          cp NOTICE "${STAGING}/"
+          mkdir -p "${STAGING}/docs"
+          cp docs/WINDOWS_COM0COM.md "${STAGING}/docs/"
+          cd "${STAGING}"
+          7z a "../dist/serialbroker-${{ github.ref_name }}-x86_64-windows.zip" .
+          cd ..
+          rm -rf "${STAGING}"
+
+      - name: Install WiX v4
+        run: dotnet tool install --global wix || true
+
+      - name: Build MSI with WiX
+        shell: bash
+        run: |
+          if command -v wix &> /dev/null || wix --version &> /dev/null; then
+            VERSION="${{ github.ref_name }}"
+            VERSION="${VERSION#v}"
+            wix build packaging/windows/serialbroker.wxs -d Version="${VERSION}" -o "dist/serialbroker-${{ github.ref_name }}-x86_64-windows.msi"
+          else
+            echo "WiX not installed, skipping MSI build"
+          fi
+
+      - name: Sign MSI
+        if: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' }}
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: bash
+        run: |
+          echo "${WINDOWS_CERT_PFX_BASE64}" | base64 -d > cert.pfx
+          signtool sign /f cert.pfx /p "${WINDOWS_CERT_PASSWORD}" "dist/serialbroker-${{ github.ref_name }}-x86_64-windows.msi"
+          rm -f cert.pfx
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+
+  publish-release:
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Flatten artifact directories
+        run: |
+          find release-assets -type f -exec mv {} release-assets/ \;
+          find release-assets -mindepth 1 -type d -delete
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

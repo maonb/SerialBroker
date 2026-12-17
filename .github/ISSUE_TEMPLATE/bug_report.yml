@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a crash, build failure, or serial transport bug in SerialBroker
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve SerialBroker! Please include diagnostic details so maintainers can reproduce without guessing.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (Ubuntu / Debian / Arch / etc.)
+        - macOS (Apple Silicon / Intel)
+        - Windows 10 / 11
+    validations:
+      required: true
+  - type: input
+    id: adapter
+    attributes:
+      label: Serial Adapter / Chipset
+      placeholder: "e.g. FTDI FT232RL, Silicon Labs CP2102, WCH CH340, or --mock"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Exact CLI/TUI/GUI flags and steps to reproduce.
+      placeholder: |
+        1. Run `broker-cli up --port /dev/ttyUSB0 --baud 115200`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic Bundle (`broker-cli doctor --export-bundle`)
+      description: |
+        Run `broker-cli doctor --export-bundle diag.json` and paste relevant redacted output.
+        (Sensitive `AUTH` / `token=` strings are automatically redacted.)
+      render: json
