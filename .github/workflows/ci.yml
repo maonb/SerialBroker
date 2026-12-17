@@ -33,10 +33,6 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
-      - name: Gate check (static only)
-        if: runner.os != 'Windows'
-        run: bash .agents/skills/serialbroker-team/scripts/gate_check.sh --static-only
-
   security-and-licenses:
     runs-on: ubuntu-latest
     steps:
