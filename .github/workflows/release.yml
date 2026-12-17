@@ -150,12 +150,15 @@ jobs:
           fi
 
       - name: Sign MSI
-        if: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' }}
         env:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: bash
         run: |
+          if [[ -z "${WINDOWS_CERT_PFX_BASE64:-}" ]]; then
+            echo "No Windows signing certificate configured; skipping MSI signing."
+            exit 0
+          fi
           echo "${WINDOWS_CERT_PFX_BASE64}" | base64 -d > cert.pfx
           signtool sign /f cert.pfx /p "${WINDOWS_CERT_PASSWORD}" "dist/serialbroker-${{ github.ref_name }}-x86_64-windows.msi"
           rm -f cert.pfx
