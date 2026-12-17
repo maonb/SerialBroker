@@ -5,13 +5,22 @@
 //! functions so that it can be exercised by unit tests without spawning a process.
 
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
-use broker_core::protocol::{BrokerError, FramingMode, PortConfig, CONTRACT_VERSION};
-use broker_core::transport::{MockSerialConfig, MockSerialDriver, SerialTransport};
+use broker_core::{
+    default_cache_dir, is_process_alive, list_available_ports, BrokerCommand, BrokerEngine,
+    BrokerError, BrokerEvent, FramingMode, LockMetadata, MockSerialConfig, MockSerialDriver,
+    PortConfig, ReconnectPolicy, SessionGuard, TokioSerialTransport, CONTRACT_VERSION,
+};
+use bytes::Bytes;
 use clap::{Args, Parser, Subcommand};
 
 /// Payload exchanged during the zero-hardware mock loopback smoke session.
 const MOCK_PING_PAYLOAD: &[u8] = b"SERIALBROKER_PING\n";
+
+/// Global atomic counter used to produce unique lock paths for parallel test invocations.
+static LOCK_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// SerialBroker command line interface.
 #[derive(Debug, Parser)]
@@ -115,38 +124,74 @@ pub fn render_export_config(cfg: &PortConfig) -> Result<String, BrokerError> {
 
 /// Run a zero-hardware loopback smoke session and return the total bytes transferred.
 ///
-/// The session writes [`MOCK_PING_PAYLOAD`] into a `MockSerialDriver` pair with loopback
-/// enabled, reads it back through the `SerialTransport` trait, verifies an exact payload
-/// match, and closes the transport cleanly.
+/// The session acquires a unique [`SessionGuard`], creates a [`MockSerialDriver`] loopback
+/// pair, spawns a [`BrokerEngine`], sends [`MOCK_PING_PAYLOAD`] through the engine, waits
+/// for the echoed `RxData` event, and shuts down cleanly.
 pub async fn run_mock_smoke(port: &str, baud: u32) -> Result<usize, BrokerError> {
     let cfg = build_port_config(port, baud, FramingMode::Raw)?;
 
+    // Acquire a unique session guard using PID + atomic counter to avoid collisions
+    // when tests run in parallel.
+    let lock_path = std::env::temp_dir().join(format!(
+        "session-{}-{}.lock",
+        std::process::id(),
+        LOCK_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let guard = SessionGuard::acquire_at(lock_path, &cfg.port_name)?;
+
+    // Create loopback mock serial driver pair.
     let mock_cfg = MockSerialConfig {
         port_name: cfg.port_name.clone(),
         baud_rate: cfg.baud_rate,
         loopback: true,
         ..MockSerialConfig::default()
     };
+    let (driver, _mock_handle) = MockSerialDriver::pair(mock_cfg)?;
 
-    let (mut driver, _handle) = MockSerialDriver::pair(mock_cfg)?;
+    // Spawn the broker engine with the mock driver.
+    let (handle, join_handle) = BrokerEngine::spawn(cfg, driver, ReconnectPolicy::default())?;
 
-    let written = driver.write_all(MOCK_PING_PAYLOAD).await?;
+    // Subscribe to broker events before sending the command.
+    let mut sub = handle.subscribe();
 
-    let mut buf = vec![0u8; MOCK_PING_PAYLOAD.len()];
-    let read = driver.read_chunk(&mut buf).await?;
+    // Send the ping payload through the engine.
+    handle
+        .send_command(BrokerCommand::Write {
+            client_id: 1,
+            payload: Bytes::from_static(MOCK_PING_PAYLOAD),
+        })
+        .await?;
 
-    if read != MOCK_PING_PAYLOAD.len() || buf.as_slice() != MOCK_PING_PAYLOAD {
-        return Err(BrokerError::Transport(format!(
-            "mock loopback payload mismatch: expected {} bytes, read {} bytes",
-            MOCK_PING_PAYLOAD.len(),
-            read
-        )));
+    // Wait for the loopback echo to arrive as an RxData event.
+    let deadline = Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout(deadline, sub.recv())
+            .await
+            .map_err(|_| {
+                BrokerError::Transport("mock smoke session timed out waiting for RxData".into())
+            })?
+            .ok_or_else(|| {
+                BrokerError::Transport("event stream closed before RxData received".into())
+            })?;
+
+        if let BrokerEvent::RxData { payload, .. } = &event {
+            if payload.as_ref() == MOCK_PING_PAYLOAD {
+                break;
+            }
+        }
     }
 
-    driver.flush().await?;
-    driver.close().await?;
+    // Shut down the engine and await its completion.
+    handle.shutdown().await?;
+    join_handle
+        .await
+        .map_err(|e| BrokerError::Transport(format!("engine join error: {e}")))?
+        .map_err(|e| BrokerError::Transport(format!("engine error: {e}")))?;
 
-    Ok(written + read)
+    // Drop the session guard to release the lock.
+    drop(guard);
+
+    Ok(MOCK_PING_PAYLOAD.len() * 2)
 }
 
 /// Handle the `up` subcommand.
@@ -160,28 +205,56 @@ async fn command_up(args: UpArgs) -> Result<ExitCode, BrokerError> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    // Real hardware path: acquire session guard, open transport, spawn engine.
+    let guard = SessionGuard::acquire(&cfg.port_name)?;
+    if guard.recovered_stale_session() {
+        eprintln!(
+            "warning: recovered stale session lock for port {}",
+            cfg.port_name
+        );
+    }
+
     println!("serialbroker up: contract v{CONTRACT_VERSION}");
     println!(
         "serialbroker up: port={} baud={}",
         cfg.port_name, cfg.baud_rate
     );
-    println!(
-        "serialbroker up: hardware attach lands in Phase 2; pass --mock for a zero-hardware smoke session"
-    );
+
+    let transport = TokioSerialTransport::open(cfg.clone())?;
+    let (handle, join_handle) = BrokerEngine::spawn(cfg, transport, ReconnectPolicy::default())?;
+
+    println!("serialbroker up: engine spawned, waiting for ctrl-c...");
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|e| BrokerError::Transport(format!("ctrl-c handler error: {e}")))?;
+
+    handle.shutdown().await?;
+    join_handle
+        .await
+        .map_err(|e| BrokerError::Transport(format!("engine join error: {e}")))?
+        .map_err(|e| BrokerError::Transport(format!("engine error: {e}")))?;
+
+    drop(guard);
+    println!("serialbroker up: shutdown complete");
     Ok(ExitCode::SUCCESS)
 }
 
 /// Handle the `list-ports` subcommand.
-fn command_list_ports() -> ExitCode {
+fn command_list_ports() -> Result<ExitCode, BrokerError> {
     println!("serialbroker list-ports: contract v{CONTRACT_VERSION}");
-    println!("  discovery backend : mock (Phase 1 stub)");
-    println!("  mock ports        : mock0, mock1");
-    println!("  host enumeration  : not implemented in Phase 1");
-    ExitCode::SUCCESS
+    let ports = list_available_ports()?;
+    if ports.is_empty() {
+        println!("  no serial ports discovered");
+    } else {
+        for port in &ports {
+            println!("  {} - {}", port.port_name, port.description);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Handle the `doctor` subcommand.
-fn command_doctor() -> ExitCode {
+fn command_doctor() -> Result<ExitCode, BrokerError> {
     println!("serialbroker doctor: contract v{CONTRACT_VERSION}");
     println!("  [ok]   contract version      : {CONTRACT_VERSION}");
     println!(
@@ -189,11 +262,62 @@ fn command_doctor() -> ExitCode {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    println!("  [stub]   device permissions    : dialout group check deferred to Phase 2");
-    println!("  [stub]   kernel driver         : ftdi_sio / cp210x probe deferred to Phase 2");
-    println!("  [stub]   udev rules            : not shipped in Phase 1");
-    println!("  [ok]   mock transport        : MockSerialDriver loopback available");
-    ExitCode::SUCCESS
+
+    // Cache directory writability check.
+    let cache_dir = default_cache_dir();
+    let cache_writable = std::fs::create_dir_all(&cache_dir).is_ok_and(|_| {
+        let test_file = cache_dir.join(".broker-cli-write-test");
+        std::fs::write(&test_file, b"").is_ok_and(|_| {
+            let _ = std::fs::remove_file(&test_file);
+            true
+        })
+    });
+    if cache_writable {
+        println!(
+            "  [ok]   cache dir             : {} (writable)",
+            cache_dir.display()
+        );
+    } else {
+        println!(
+            "  [warn] cache dir             : {} (NOT writable)",
+            cache_dir.display()
+        );
+    }
+
+    // Session lock status check.
+    let lock_path = cache_dir.join("session.lock");
+    if !lock_path.exists() {
+        println!("  [ok]   session.lock          : absent (no active session)");
+    } else if let Some(meta) = std::fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<LockMetadata>(&s).ok())
+    {
+        if is_process_alive(meta.pid) {
+            println!(
+                "  [info] session.lock          : active (pid={}, port={})",
+                meta.pid, meta.port_name
+            );
+        } else {
+            println!(
+                "  [warn] session.lock          : stale (pid={} not alive, port={})",
+                meta.pid, meta.port_name
+            );
+        }
+    } else {
+        println!("  [warn] session.lock          : present but unreadable");
+    }
+
+    // Discovered hardware port count.
+    match list_available_ports() {
+        Ok(ports) => {
+            println!("  [info] discovered ports      : {}", ports.len());
+        }
+        Err(e) => {
+            println!("  [warn] discovered ports      : enumeration failed ({e})");
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Handle the `export-config` subcommand.
@@ -209,8 +333,8 @@ fn command_export_config(args: ExportConfigArgs) -> Result<ExitCode, BrokerError
 async fn dispatch(cli: Cli) -> Result<ExitCode, BrokerError> {
     match cli.command {
         Command::Up(args) => command_up(args).await,
-        Command::ListPorts => Ok(command_list_ports()),
-        Command::Doctor => Ok(command_doctor()),
+        Command::ListPorts => command_list_ports(),
+        Command::Doctor => command_doctor(),
         Command::ExportConfig(args) => command_export_config(args),
     }
 }
@@ -243,7 +367,7 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broker_core::protocol::ErrorCode;
+    use broker_core::ErrorCode;
 
     #[test]
     fn parses_up_with_mock_flag() {

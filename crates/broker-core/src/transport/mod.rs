@@ -1,12 +1,14 @@
 //! Serial transport trait and implementations (isolated from core business logic).
 
 pub mod mock;
+pub mod serial;
 
 use async_trait::async_trait;
 
 use crate::protocol::BrokerError;
 
 pub use mock::{MockFault, MockSerialConfig, MockSerialDriver, MockSerialHandle};
+pub use serial::{list_available_ports, DiscoveredPort, TokioSerialTransport};
 
 /// Abstract async serial transport implemented by real hardware and `MockSerialDriver`.
 #[async_trait]

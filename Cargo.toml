@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/broker-core",
     "crates/broker-cli",
+    "crates/broker-tui",
     "crates/broker-gui",
 ]
 
@@ -16,7 +17,16 @@ rust-version = "1.75"
 async-trait = "0.1"
 bytes = { version = "1", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+libc = "0.2"
+ratatui = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "signal"] }
+tokio-serial = "5"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

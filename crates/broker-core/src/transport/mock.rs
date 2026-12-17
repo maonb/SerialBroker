@@ -284,6 +284,13 @@ impl crate::transport::SerialTransport for MockSerialDriver {
         let max_read = buf.len().min(self.config.max_chunk_bytes);
 
         loop {
+            let notified = self.shared.rx_notify.notified();
+            let disconnect_notified = self.shared.disconnect_notify.notified();
+            tokio::pin!(notified);
+            tokio::pin!(disconnect_notified);
+            notified.as_mut().enable();
+            disconnect_notified.as_mut().enable();
+
             if !self.is_connected() {
                 return Err(BrokerError::Disconnected("transport closed".into()));
             }
@@ -322,8 +329,8 @@ impl crate::transport::SerialTransport for MockSerialDriver {
             }
 
             tokio::select! {
-                _ = self.shared.rx_notify.notified() => continue,
-                _ = self.shared.disconnect_notify.notified() => {
+                _ = &mut notified => continue,
+                _ = &mut disconnect_notified => {
                     self.shared.connected.store(false, Ordering::SeqCst);
                     return Err(BrokerError::Disconnected("peer disconnected".into()));
                 }
