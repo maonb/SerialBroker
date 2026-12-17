@@ -6,7 +6,35 @@ targets = []
 all-features = true
 
 [advisories]
-ignore = []
+ignore = [
+    # ── quick-xml 0.30.0 (via eframe -> egui-winit -> accesskit -> atspi ->
+    #    zbus-lockstep -> zbus_xml; Linux D-Bus accessibility support) ──
+    # Both advisories require parsing untrusted/network XML; SerialBroker is
+    # local-first and only parses local D-Bus introspection data, so the DoS
+    # vectors are not reachable. Revisit when eframe/egui is upgraded past 0.31.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    # ── lru 0.12.5 (via ratatui 0.29 layout cache) ──
+    # ratatui uses LruCache<(Rect, Layout), (Segments, Spacers)> only for
+    # layout caching: it never calls pop() or iter_mut(), and the key type is
+    # a plain tuple whose Drop cannot panic. Both unsound vectors are
+    # unreachable. Patched versions (>=0.16.3 / >=0.18.2) require a ratatui
+    # major upgrade (0.30 restructures the crate); revisit then.
+    "RUSTSEC-2026-0002",
+    "RUSTSEC-2026-0253",
+    # ── unmaintained (informational, no security impact) ──
+    # paste: tiny proc-macro used by ratatui stylize helpers.
+    # ttf-parser: font parsing inside egui/epaint for GUI text rendering.
+    # zbus_names/zvariant/zvariant_derive: D-Bus wire types for Linux
+    # accessibility (accesskit); merged into zbus 6.0 upstream.
+    # All are transitive deps pinned by ratatui 0.29 / eframe 0.31; revisit
+    # on the next major UI-stack upgrade.
+    "RUSTSEC-2024-0436",
+    "RUSTSEC-2026-0192",
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+]
 yanked = "deny"
 
 [licenses]
@@ -24,6 +52,9 @@ allow = [
     "Unicode-DFS-2016",
     "Zlib",
     "BSL-1.0",
+    # Fonts bundled by egui/epaint_default_fonts (epaper fonts).
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
 ]
 
 [bans]

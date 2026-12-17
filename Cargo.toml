@@ -19,6 +19,7 @@ keywords = ["serial", "uart", "broker", "embedded", "cli"]
 categories = ["command-line-utilities", "hardware-support", "development-tools"]
 
 [workspace.dependencies]
+broker-core = { path = "crates/broker-core", version = "0.1.0" }
 async-trait = "0.1"
 bytes = { version = "1", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }

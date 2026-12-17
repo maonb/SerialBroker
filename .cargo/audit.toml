@@ -1,0 +1,25 @@
+# cargo-audit configuration for SerialBroker
+# Kept in sync with the ignore list in deny.toml (same RustSec advisory DB).
+
+[advisories]
+ignore = [
+    # quick-xml 0.30.0 (via eframe -> egui-winit -> accesskit -> atspi ->
+    # zbus-lockstep -> zbus_xml; Linux D-Bus accessibility support). Both
+    # advisories require parsing untrusted/network XML; SerialBroker is
+    # local-first and only parses local D-Bus introspection data.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    # lru 0.12.5 (via ratatui 0.29 layout cache). ratatui never calls pop()
+    # or iter_mut() on the cache and the key type cannot panic on Drop, so
+    # both unsound vectors are unreachable.
+    "RUSTSEC-2026-0002",
+    "RUSTSEC-2026-0253",
+    # Unmaintained (informational, no security impact): paste (ratatui),
+    # ttf-parser (egui fonts), zbus_names/zvariant/zvariant_derive (D-Bus
+    # accessibility types merged into zbus 6.0 upstream).
+    "RUSTSEC-2024-0436",
+    "RUSTSEC-2026-0192",
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+]
