@@ -1,13 +1,17 @@
 //! Serial transport trait and implementations (isolated from core business logic).
 
+pub mod ipc;
 pub mod mock;
+pub mod scanner;
 pub mod serial;
 
 use async_trait::async_trait;
 
 use crate::protocol::BrokerError;
 
+pub use ipc::{BoundEndpoint, IpcAuthPolicy, IpcServer};
 pub use mock::{MockFault, MockSerialConfig, MockSerialDriver, MockSerialHandle};
+pub use scanner::{classify_usb_adapter, scan_os_ports, ScannedPort};
 pub use serial::{list_available_ports, DiscoveredPort, TokioSerialTransport};
 
 /// Abstract async serial transport implemented by real hardware and `MockSerialDriver`.

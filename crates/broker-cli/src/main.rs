@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use broker_core::{
-    default_cache_dir, is_process_alive, list_available_ports, BrokerCommand, BrokerEngine,
-    BrokerError, BrokerEvent, FramingMode, LockMetadata, MockSerialConfig, MockSerialDriver,
+    export_diagnostic_bundle, run_diagnostics, scan_os_ports, BrokerCommand, BrokerEngine,
+    BrokerError, BrokerEvent, DiagnosticSeverity, FramingMode, MockSerialConfig, MockSerialDriver,
     PortConfig, ReconnectPolicy, SessionGuard, TokioSerialTransport, CONTRACT_VERSION,
 };
 use bytes::Bytes;
@@ -43,7 +43,7 @@ pub enum Command {
     /// List available (or mock) serial ports.
     ListPorts,
     /// Print the Phase 1 diagnostic checklist.
-    Doctor,
+    Doctor(DoctorArgs),
     /// Emit a validated `PortConfig` as pretty JSON.
     ExportConfig(ExportConfigArgs),
 }
@@ -62,6 +62,14 @@ pub struct UpArgs {
     /// Run a `MockSerialDriver` loopback smoke session with zero hardware.
     #[arg(long)]
     pub mock: bool,
+}
+
+/// Arguments for the `doctor` subcommand.
+#[derive(Debug, Args, Clone, PartialEq, Eq)]
+pub struct DoctorArgs {
+    /// Export a diagnostic bundle to the given path.
+    #[arg(long, value_name = "PATH")]
+    pub export_bundle: Option<std::path::PathBuf>,
 }
 
 /// Arguments for the `export-config` subcommand.
@@ -242,79 +250,48 @@ async fn command_up(args: UpArgs) -> Result<ExitCode, BrokerError> {
 /// Handle the `list-ports` subcommand.
 fn command_list_ports() -> Result<ExitCode, BrokerError> {
     println!("serialbroker list-ports: contract v{CONTRACT_VERSION}");
-    let ports = list_available_ports()?;
+    let ports = scan_os_ports()?;
     if ports.is_empty() {
         println!("  no serial ports discovered");
     } else {
         for port in &ports {
+            if let Some(ref stable_id) = port.stable_id {
+                println!("  {stable_id}");
+            }
             println!("  {} - {}", port.port_name, port.description);
+            if let Some(ref hint) = port.adapter_hint {
+                println!("    adapter: {hint}");
+            }
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
 /// Handle the `doctor` subcommand.
-fn command_doctor() -> Result<ExitCode, BrokerError> {
-    println!("serialbroker doctor: contract v{CONTRACT_VERSION}");
-    println!("  [ok]   contract version      : {CONTRACT_VERSION}");
-    println!(
-        "  [info]   platform              : {} / {}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
+fn command_doctor(args: DoctorArgs) -> Result<ExitCode, BrokerError> {
+    let report = run_diagnostics();
 
-    // Cache directory writability check.
-    let cache_dir = default_cache_dir();
-    let cache_writable = std::fs::create_dir_all(&cache_dir).is_ok_and(|_| {
-        let test_file = cache_dir.join(".broker-cli-write-test");
-        std::fs::write(&test_file, b"").is_ok_and(|_| {
-            let _ = std::fs::remove_file(&test_file);
-            true
-        })
-    });
-    if cache_writable {
-        println!(
-            "  [ok]   cache dir             : {} (writable)",
-            cache_dir.display()
-        );
-    } else {
-        println!(
-            "  [warn] cache dir             : {} (NOT writable)",
-            cache_dir.display()
-        );
+    println!("serialbroker doctor: contract v{}", report.contract_version);
+    println!("  platform: {} / {}", report.os, report.arch);
+
+    for check in &report.checks {
+        let tag = match check.severity {
+            DiagnosticSeverity::Ok => "[ok]",
+            DiagnosticSeverity::Info => "[info]",
+            DiagnosticSeverity::Warn => "[warn]",
+            DiagnosticSeverity::Error => "[err]",
+        };
+        println!("  {tag} {}: {}", check.name, check.detail);
+        if let Some(ref remediation) = check.remediation {
+            println!("    remediation: {remediation}");
+        }
     }
 
-    // Session lock status check.
-    let lock_path = cache_dir.join("session.lock");
-    if !lock_path.exists() {
-        println!("  [ok]   session.lock          : absent (no active session)");
-    } else if let Some(meta) = std::fs::read_to_string(&lock_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<LockMetadata>(&s).ok())
-    {
-        if is_process_alive(meta.pid) {
-            println!(
-                "  [info] session.lock          : active (pid={}, port={})",
-                meta.pid, meta.port_name
-            );
-        } else {
-            println!(
-                "  [warn] session.lock          : stale (pid={} not alive, port={})",
-                meta.pid, meta.port_name
-            );
-        }
-    } else {
-        println!("  [warn] session.lock          : present but unreadable");
-    }
+    println!("  discovered ports: {}", report.discovered_ports.len());
 
-    // Discovered hardware port count.
-    match list_available_ports() {
-        Ok(ports) => {
-            println!("  [info] discovered ports      : {}", ports.len());
-        }
-        Err(e) => {
-            println!("  [warn] discovered ports      : enumeration failed ({e})");
-        }
+    if let Some(ref path) = args.export_bundle {
+        let bundle_path = export_diagnostic_bundle(path, &[])?;
+        println!("  diagnostic bundle exported to: {}", bundle_path.display());
     }
 
     Ok(ExitCode::SUCCESS)
@@ -334,7 +311,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, BrokerError> {
     match cli.command {
         Command::Up(args) => command_up(args).await,
         Command::ListPorts => command_list_ports(),
-        Command::Doctor => command_doctor(),
+        Command::Doctor(args) => command_doctor(args),
         Command::ExportConfig(args) => command_export_config(args),
     }
 }
@@ -346,6 +323,13 @@ fn report_error(err: &BrokerError) {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
@@ -409,7 +393,32 @@ mod tests {
         assert!(matches!(cli.command, Command::ListPorts));
 
         let cli = Cli::try_parse_from(["serialbroker", "doctor"]).expect("parse doctor");
-        assert!(matches!(cli.command, Command::Doctor));
+        match cli.command {
+            Command::Doctor(args) => {
+                assert!(args.export_bundle.is_none());
+            }
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_doctor_with_export_bundle() {
+        let cli = Cli::try_parse_from([
+            "serialbroker",
+            "doctor",
+            "--export-bundle",
+            "/tmp/test-bundle.json",
+        ])
+        .expect("parse doctor --export-bundle");
+        match cli.command {
+            Command::Doctor(args) => {
+                assert_eq!(
+                    args.export_bundle,
+                    Some(std::path::PathBuf::from("/tmp/test-bundle.json"))
+                );
+            }
+            other => panic!("unexpected subcommand: {other:?}"),
+        }
     }
 
     #[test]
@@ -547,5 +556,38 @@ mod tests {
 
         let err = run_mock_smoke("mock0", 0).await.expect_err("zero baud");
         assert_eq!(err.code(), ErrorCode::InvalidConfig);
+    }
+
+    #[tokio::test]
+    async fn doctor_exports_valid_bundle_file() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "broker-cli-test-bundle-{}-{}.json",
+            std::process::id(),
+            LOCK_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        let args = DoctorArgs {
+            export_bundle: Some(temp_path.clone()),
+        };
+
+        let result = command_doctor(args);
+        assert!(result.is_ok(), "command_doctor should succeed: {result:?}");
+
+        let content =
+            std::fs::read_to_string(&temp_path).expect("bundle file should exist and be readable");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&content).expect("bundle should be valid JSON");
+
+        assert_eq!(
+            parsed
+                .get("report")
+                .and_then(|r| r.get("contract_version"))
+                .and_then(|v| v.as_str()),
+            Some(CONTRACT_VERSION),
+            "bundle report must contain contract_version"
+        );
+
+        let _ = std::fs::remove_file(&temp_path);
     }
 }

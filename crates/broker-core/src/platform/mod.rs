@@ -26,6 +26,11 @@ pub fn is_process_alive(pid: u32) -> bool {
     os::is_process_alive(pid)
 }
 
+/// Check OS-specific serial device permissions (e.g., `dialout`/`uucp` group on Linux).
+pub fn check_serial_permissions() -> (bool, String) {
+    os::check_serial_permissions()
+}
+
 /// Metadata persisted in the session lockfile for crash recovery.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LockMetadata {

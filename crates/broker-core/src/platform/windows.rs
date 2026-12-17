@@ -33,3 +33,11 @@ pub(crate) fn default_cache_dir() -> PathBuf {
     }
     std::env::temp_dir().join("serialbroker")
 }
+
+/// Check serial port permissions on Windows.
+pub(crate) fn check_serial_permissions() -> (bool, String) {
+    (
+        true,
+        "Windows COM port access uses standard user ACLs".to_string(),
+    )
+}

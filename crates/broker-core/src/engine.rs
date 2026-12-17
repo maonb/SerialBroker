@@ -1,16 +1,18 @@
 // crates/broker-core/src/engine.rs
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use tokio::sync::{broadcast, mpsc};
+use tracing::{debug, info, warn};
 
 use crate::framing::{FrameDecoder, DEFAULT_MAX_FRAME_BYTES};
 use crate::protocol::{
     BrokerCommand, BrokerError, BrokerEvent, BrokerStats, ConnectionState, DropPolicy, ErrorCode,
-    PortConfig,
+    PortConfig, VirtualPortId, VirtualPortSpec,
 };
 use crate::transport::SerialTransport;
 
@@ -108,6 +110,26 @@ impl BrokerSubscriber {
                 })
             }
             Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+
+    /// Non-blocking poll for the next event, recording lag as `BackpressureDropped`.
+    pub fn try_recv(&mut self) -> Option<BrokerEvent> {
+        match self.rx.try_recv() {
+            Ok(evt) => Some(evt),
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                self.stats
+                    .dropped_rx_events
+                    .fetch_add(skipped, Ordering::Relaxed);
+                Some(BrokerEvent::BackpressureDropped {
+                    client_id: None,
+                    dropped_count: skipped,
+                    policy: DropPolicy::DropOldest,
+                })
+            }
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                None
+            }
         }
     }
 }
@@ -210,7 +232,9 @@ impl BrokerEngine {
             let mut seq: u64 = 1;
             let mut read_buf = vec![0u8; config.buffers.max_chunk_bytes];
             let mut frames: Vec<Bytes> = Vec::new();
+            let mut active_virtual_ports: HashMap<VirtualPortId, VirtualPortSpec> = HashMap::new();
 
+            info!(port = %config.port_name, baud = config.baud_rate, "broker engine connected");
             // Emit initial connected state.
             let _ = event_tx.send(BrokerEvent::StateChanged(ConnectionState::Connected));
 
@@ -257,20 +281,49 @@ impl BrokerEngine {
                                             });
                                         }
                                         BrokerCommand::Disconnect => {
+                                            info!(port = %config.port_name, "disconnect requested");
                                             let _ = transport.close().await;
                                             connected = false;
                                             current_state = ConnectionState::Disconnected;
                                             let _ = event_tx.send(BrokerEvent::StateChanged(ConnectionState::Disconnected));
                                         }
                                         BrokerCommand::Shutdown => {
+                                            info!(port = %config.port_name, "shutdown requested");
                                             let _ = transport.close().await;
                                             let _ = event_tx.send(BrokerEvent::StateChanged(ConnectionState::Disconnected));
                                             return Ok(());
                                         }
-                                        BrokerCommand::Connect(_)
-                                        | BrokerCommand::AddVirtualPort(_)
-                                        | BrokerCommand::RemoveVirtualPort { .. } => {
-                                            // Acknowledged but no-op in v1.0 engine.
+                                        BrokerCommand::AddVirtualPort(spec) => {
+                                            if spec.id.trim().is_empty() {
+                                                let _ = event_tx.send(BrokerEvent::Error {
+                                                    code: ErrorCode::InvalidConfig,
+                                                    message: "virtual port id cannot be empty".to_string(),
+                                                });
+                                            } else if active_virtual_ports.contains_key(&spec.id) {
+                                                let _ = event_tx.send(BrokerEvent::Error {
+                                                    code: ErrorCode::InvalidConfig,
+                                                    message: format!("virtual port '{}' already exists", spec.id),
+                                                });
+                                            } else {
+                                                let id = spec.id.clone();
+                                                active_virtual_ports.insert(id.clone(), spec);
+                                                info!(virtual_port_id = %id, "virtual port added");
+                                                let _ = event_tx.send(BrokerEvent::VirtualPortAdded { id });
+                                            }
+                                        }
+                                        BrokerCommand::RemoveVirtualPort { id } => {
+                                            if active_virtual_ports.remove(&id).is_some() {
+                                                info!(virtual_port_id = %id, "virtual port removed");
+                                                let _ = event_tx.send(BrokerEvent::VirtualPortRemoved { id });
+                                            } else {
+                                                let _ = event_tx.send(BrokerEvent::Error {
+                                                    code: ErrorCode::PortNotFound,
+                                                    message: format!("virtual port '{}' not found", id),
+                                                });
+                                            }
+                                        }
+                                        BrokerCommand::Connect(_) => {
+                                            debug!(port = %config.port_name, "connect ignored while already connected");
                                         }
                                     }
                                 }
@@ -319,12 +372,14 @@ impl BrokerEngine {
                                         }
                                     }
                                 }
-                                Err(_) => {
+                                Err(err) => {
+                                    warn!(port = %config.port_name, error = %err, "transport disconnected; entering reconnect loop");
                                     // Disconnected – enter reconnect loop.
                                     connected = false;
                                     let mut attempt: u32 = 1;
                                     loop {
                                         current_state = ConnectionState::Reconnecting { attempt };
+                                        debug!(port = %config.port_name, attempt, "attempting transport reconnect");
                                         let _ = event_tx.send(BrokerEvent::StateChanged(
                                             ConnectionState::Reconnecting { attempt },
                                         ));
@@ -379,6 +434,7 @@ impl BrokerEngine {
                                                 stats.reconnect_count.fetch_add(1, Ordering::Relaxed);
                                                 connected = true;
                                                 current_state = ConnectionState::Connected;
+                                                info!(port = %config.port_name, attempt, "transport reconnected");
                                                 let _ = event_tx.send(BrokerEvent::StateChanged(ConnectionState::Connected));
                                                 break;
                                             }
