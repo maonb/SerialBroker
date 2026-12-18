@@ -4,6 +4,16 @@ All notable changes to SerialBroker are documented in this file following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-18
+
+### Added
+- Painted LED status indicator on virtual port cards in `broker-gui` (`ON` / `OFF` visual state).
+- Session-scoped virtual port naming, multi-instance badges, and live conflict warnings in `broker-gui`.
+
+### Fixed
+- Synced virtual port `ON`/`OFF` state with live `ipc_servers` and hardened multi-instance support across `broker-core` and `broker-gui`.
+- Scoped `SessionGuard` lockfile per canonical serial port to prevent cross-port lock collisions.
+
 ## [0.1.1] - 2026-12-18
 
 ### Added

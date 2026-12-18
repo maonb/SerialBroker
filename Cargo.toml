@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 rust-version = "1.85"
@@ -19,7 +19,7 @@ keywords = ["serial", "uart", "broker", "embedded", "cli"]
 categories = ["command-line-utilities", "hardware-support", "development-tools"]
 
 [workspace.dependencies]
-broker-core = { path = "crates/broker-core", version = "0.1.1" }
+broker-core = { path = "crates/broker-core", version = "0.1.2" }
 async-trait = "0.1"
 bytes = { version = "1", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
