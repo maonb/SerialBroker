@@ -420,9 +420,49 @@ fn render_vports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
                 .inner_margin(6.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let toggle_label = if is_active { "● ON" } else { "○ OFF" };
+                        // Painted LED status indicator (avoids missing Unicode glyph boxes)
+                        let (led_color, led_glow, led_tip) = match &rt_state {
+                            VirtualPortRuntime::Active { .. } => (
+                                egui::Color32::from_rgb(63, 185, 80),
+                                Some(egui::Color32::from_rgba_unmultiplied(63, 185, 80, 70)),
+                                "Active (listening)",
+                            ),
+                            VirtualPortRuntime::Suspended => (
+                                egui::Color32::from_rgb(210, 153, 34),
+                                Some(egui::Color32::from_rgba_unmultiplied(210, 153, 34, 60)),
+                                "Suspended (will restore on connect)",
+                            ),
+                            VirtualPortRuntime::Error(_) => (
+                                egui::Color32::from_rgb(248, 81, 73),
+                                Some(egui::Color32::from_rgba_unmultiplied(248, 81, 73, 70)),
+                                "Error",
+                            ),
+                            VirtualPortRuntime::Inactive => {
+                                (egui::Color32::from_rgb(90, 98, 110), None, "Inactive")
+                            }
+                        };
+                        let (led_rect, led_resp) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        let center = led_rect.center();
+                        if let Some(glow) = led_glow {
+                            ui.painter().circle_filled(center, 6.5, glow);
+                        }
+                        ui.painter().circle_filled(center, 4.0, led_color);
+                        led_resp.on_hover_text(led_tip);
+
+                        let toggle_btn = if is_active {
+                            egui::Button::new(
+                                egui::RichText::new("ON")
+                                    .color(egui::Color32::WHITE)
+                                    .small()
+                                    .strong(),
+                            )
+                            .fill(egui::Color32::from_rgb(35, 134, 54))
+                        } else {
+                            egui::Button::new(egui::RichText::new("OFF").small())
+                        };
                         if ui
-                            .small_button(toggle_label)
+                            .add(toggle_btn)
                             .on_hover_text("Toggle virtual port (auto-connects if needed)")
                             .clicked()
                         {
