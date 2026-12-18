@@ -7,9 +7,32 @@
 
 ---
 
+## Why SerialBroker? (Motivation)
+
+Embedded development is no longer a solo job: **a human engineer and an AI agent now work on the same board at the same time.** The UART console is the one channel both of them need — boot logs, kernel panics, shell prompts, firmware debug output.
+
+But Linux serial ports (`/dev/ttyUSB*`, `/dev/ttyACM*`) are effectively **single-owner**: when `minicom`, `picocom` or a flashing script opens the port, nobody else can reliably open it. In practice this means:
+
+- The engineer watches the console, so the AI agent **cannot observe** the same output.
+- The AI agent runs a test or flashes firmware, so the engineer **loses the live view** and cannot step in.
+- Two parties writing at once corrupt each other's commands, with no arbitration or visibility.
+- A crashed tool leaves stale locks and a broken `termios` state that block the next session.
+
+**SerialBroker removes this limit.** It is the sole owner of the physical port and exposes it to many clients at once, so that humans and AI can:
+
+| Goal | How |
+|---|---|
+| **Open together** | Any number of clients attach to one port through a local broker, with no "device busy" errors. |
+| **Observe together** | Every byte is fanned out to all readers, so the human TUI/GUI and the AI agent see the same stream in real time. |
+| **Operate together** | Writes are brokered, and `read_only` mode lets an AI (or human) watch safely without touching the device. |
+
+The result is true human–AI pair development for embedded products: the AI can run commands and analyze logs while the engineer watches, intervenes and takes over at any moment, with no port juggling.
+
+---
+
 ## Overview & Key Features
 
-**SerialBroker** is a cross-platform, zero-footprint, high-throughput UART/Serial multiplexer that lets multiple consumers read and write a single physical serial port simultaneously.
+**SerialBroker** is a cross-platform, zero-footprint, high-throughput UART/Serial multiplexer that lets multiple consumers — humans, scripts, and AI agents — read and write a single physical serial port simultaneously.
 
 - **Three frontends, one core** — CLI (`broker-cli`), TUI (`broker-tui`), and Desktop GUI (`broker-gui`) communicate with the engine exclusively through a frozen `BrokerCommand` / `BrokerEvent` protocol.
 - **Fan-out architecture** — a single serial session is broadcast to unlimited concurrent readers via zero-copy `bytes::Bytes` with bounded channels and explicit backpressure.
