@@ -157,7 +157,7 @@ mod tests {
         assert_eq!(app.current_profile().virtual_ports.len(), 1);
         assert_eq!(
             app.session.vport_state("maoK3"),
-            &VirtualPortRuntime::Suspended
+            VirtualPortRuntime::Suspended
         );
     }
 

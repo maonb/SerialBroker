@@ -120,16 +120,40 @@ impl ConnectionSession {
     }
 
     pub fn active_vport_count(&self) -> usize {
-        self.vport_states
-            .values()
-            .filter(|s| matches!(s, VirtualPortRuntime::Active { .. }))
-            .count()
+        self.ipc_servers.len()
     }
 
-    pub fn vport_state(&self, id: &str) -> &VirtualPortRuntime {
+    /// Return the live endpoint label for an active `IpcServer`.
+    pub fn live_endpoint_label(server: &IpcServer) -> String {
+        match server.endpoint() {
+            BoundEndpoint::TcpLoopback(addr) => addr.to_string(),
+            BoundEndpoint::UnixSocket(path) => path.display().to_string(),
+            BoundEndpoint::UnixPty {
+                slave_path,
+                symlink_path,
+            } => symlink_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| slave_path.display().to_string()),
+        }
+    }
+
+    /// Single source of truth: if `ipc_servers` holds a live server for `id`,
+    /// it is ALWAYS `Active`, preventing false `OFF` flickers in the UI.
+    pub fn vport_state(&self, id: &str) -> VirtualPortRuntime {
+        if let Some(server) = self.ipc_servers.iter().find(|s| s.spec().id == id) {
+            return VirtualPortRuntime::Active {
+                endpoint_label: Self::live_endpoint_label(server),
+            };
+        }
         self.vport_states
             .get(id)
-            .unwrap_or(&VirtualPortRuntime::Inactive)
+            .cloned()
+            .unwrap_or(VirtualPortRuntime::Inactive)
+    }
+
+    pub fn is_vport_active(&self, id: &str) -> bool {
+        self.ipc_servers.iter().any(|s| s.spec().id == id)
     }
 
     /// Push a log entry, enforcing `MAX_GUI_LOG_ENTRIES` with DropOldest policy.
@@ -258,10 +282,7 @@ impl ConnectionSession {
                 "Virtual port ID cannot be empty".to_string(),
             ));
         }
-        if matches!(
-            self.vport_states.get(&spec.id),
-            Some(VirtualPortRuntime::Active { .. })
-        ) {
+        if self.is_vport_active(&spec.id) {
             return Err(BrokerError::InvalidConfig(format!(
                 "Virtual port ID '{}' is already active",
                 spec.id
@@ -340,10 +361,12 @@ impl ConnectionSession {
                 rt.block_on(server.shutdown());
             }
             removed = true;
-        }
-        if let Some(ref handle) = self.handle {
-            let _ =
-                handle.try_send_command(BrokerCommand::RemoveVirtualPort { id: id.to_string() });
+            // Only notify the engine when this vport was actually active,
+            // avoiding spurious "virtual port '...' not found" engine errors.
+            if let Some(ref handle) = self.handle {
+                let _ = handle
+                    .try_send_command(BrokerCommand::RemoveVirtualPort { id: id.to_string() });
+            }
         }
         if let Some(state) = self.vport_states.get_mut(id) {
             if matches!(state, VirtualPortRuntime::Active { .. }) {

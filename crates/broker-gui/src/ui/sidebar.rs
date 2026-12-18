@@ -4,6 +4,7 @@ use crate::app::{vport_kind_summary, ActiveDialog, SerialBrokerApp, VportTranspo
 use crate::commands::GuiCommand;
 use crate::config::{RailTab, SavedVirtualPort};
 use crate::session::VirtualPortRuntime;
+use broker_core::platform::active_lock_holder_pid;
 use broker_core::platform::privilege::has_rw_access;
 use broker_core::VirtualPortKind;
 use eframe::egui;
@@ -264,11 +265,18 @@ fn render_ports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
             }
 
             let needs_perm = !has_rw_access(Path::new(&port.port_name));
-            let lock_suffix = if needs_perm { " [LOCK]" } else { "" };
+            let holder = active_lock_holder_pid(&port.port_name);
+            let my_pid = std::process::id();
+            let status_suffix = match holder {
+                Some(pid) if pid == my_pid => " [THIS APP]".to_string(),
+                Some(pid) => format!(" [IN USE: PID {pid}]"),
+                None if needs_perm => " [LOCK]".to_string(),
+                None => String::new(),
+            };
             let friendly = if let Some(ref hint) = port.adapter_hint {
-                format!("{hint} — {}{lock_suffix}", port.port_name)
+                format!("{hint} — {}{status_suffix}", port.port_name)
             } else {
-                format!("{}{lock_suffix}", port.port_name)
+                format!("{}{status_suffix}", port.port_name)
             };
 
             let resp = ui
@@ -300,7 +308,10 @@ fn render_vports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("+ Add").clicked() {
                 let tcp_port = app.suggest_free_tcp_port();
-                let next_num = app.current_profile().virtual_ports.len() + 1;
+                let mut next_num = app.current_profile().virtual_ports.len() + 1;
+                while Path::new(&format!("/tmp/ttyV-vport-{next_num}")).exists() {
+                    next_num += 1;
+                }
                 let default_id = format!("vport-{next_num}");
                 let pty_symlink = format!("/tmp/ttyV-{default_id}");
                 let (transport, default_kind) = if cfg!(unix) {
@@ -363,7 +374,7 @@ fn render_vports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
         }
 
         for (idx, vp) in vports.iter().enumerate() {
-            let rt_state = app.session.vport_state(&vp.id).clone();
+            let rt_state = app.session.vport_state(&vp.id);
             let is_active = matches!(rt_state, VirtualPortRuntime::Active { .. });
             let (badge, default_ep, cli_cmd) = vport_kind_summary(&vp.kind);
             let display_ep = match &rt_state {

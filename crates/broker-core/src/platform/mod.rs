@@ -75,6 +75,21 @@ pub fn lock_path_for_port_in(cache_dir: &Path, port_name: &str) -> PathBuf {
     cache_dir.join(format!("session-{safe_key}.lock"))
 }
 
+/// Return the PID of an active SerialBroker process holding a lock on `port_name`, if any.
+pub fn active_lock_holder_pid(port_name: &str) -> Option<u32> {
+    if port_name.trim().is_empty() {
+        return None;
+    }
+    let lock_path = lock_path_for_port_in(&default_cache_dir(), port_name);
+    let content = fs::read_to_string(lock_path).ok()?;
+    let meta: LockMetadata = serde_json::from_str(&content).ok()?;
+    if meta.pid != 0 && is_process_alive(meta.pid) {
+        Some(meta.pid)
+    } else {
+        None
+    }
+}
+
 impl SessionGuard {
     /// Acquire a per-port session lock using the default cache directory.
     pub fn acquire(port_name: &str) -> Result<Self, BrokerError> {

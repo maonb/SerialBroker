@@ -53,7 +53,15 @@ pub fn spawn_unix_pty(
                     std::fs::create_dir_all(parent)?;
                 }
             }
-            if link.exists() || link.symlink_metadata().is_ok() {
+            if link.symlink_metadata().is_ok() {
+                // If an existing symlink still points to a live PTY slave, do not steal it
+                // from another running SerialBroker instance.
+                if link.exists() {
+                    return Err(BrokerError::InvalidConfig(format!(
+                        "PTY symlink '{}' is already in use by another instance",
+                        link.display()
+                    )));
+                }
                 let _ = std::fs::remove_file(&link);
             }
             std::os::unix::fs::symlink(&slave_path, &link)?;

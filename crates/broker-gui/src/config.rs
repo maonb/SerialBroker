@@ -398,13 +398,32 @@ pub fn load_config(path: &Path) -> (AppConfig, Option<String>) {
 }
 
 /// Atomically persist `AppConfig` to `path` (write `.tmp` -> sync -> chmod 0600 -> rename).
-pub fn save_config_atomic(path: &Path, cfg: &AppConfig) -> Result<(), String> {
+///
+/// Merges sessions created by other concurrent SerialBroker instances while respecting
+/// `deleted_session_ids` explicitly removed in this instance.
+pub fn save_config_atomic(
+    path: &Path,
+    cfg: &AppConfig,
+    deleted_session_ids: &[String],
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create config dir {}: {e}", parent.display()))?;
     }
 
-    let sanitized = cfg.sanitized_for_disk();
+    let mut sanitized = cfg.sanitized_for_disk();
+    if path.exists() {
+        if let Ok(existing_raw) = std::fs::read_to_string(path) {
+            if let Ok(disk_cfg) = serde_json::from_str::<AppConfig>(&existing_raw) {
+                for disk_sess in disk_cfg.sessions {
+                    let was_deleted = deleted_session_ids.iter().any(|d| d == &disk_sess.id);
+                    if !was_deleted && !sanitized.sessions.iter().any(|s| s.id == disk_sess.id) {
+                        sanitized.sessions.push(disk_sess);
+                    }
+                }
+            }
+        }
+    }
     let json = serde_json::to_string_pretty(&sanitized)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
 
@@ -470,7 +489,7 @@ mod tests {
         });
         cfg.sessions.push(sess);
 
-        save_config_atomic(&path, &cfg).expect("save should succeed");
+        save_config_atomic(&path, &cfg, &[]).expect("save should succeed");
         let (loaded, warn) = load_config(&path);
         assert!(warn.is_none());
         assert_eq!(loaded.sessions.len(), 1);
@@ -516,7 +535,7 @@ mod tests {
         // Saving with mock_mode = true in memory must not write it to disk
         let mut cfg = AppConfig::default();
         cfg.ui.mock_mode = true;
-        save_config_atomic(&path, &cfg).unwrap();
+        save_config_atomic(&path, &cfg, &[]).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("mock_mode"));
 

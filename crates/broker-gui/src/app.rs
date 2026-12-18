@@ -112,6 +112,7 @@ pub struct SerialBrokerApp {
     pub config: AppConfig,
     pub config_dirty: bool,
     pub last_config_save: Instant,
+    pub deleted_session_ids: Vec<String>,
 
     /// Index of the currently selected session in `config.sessions` (if any).
     pub active_session_idx: Option<usize>,
@@ -162,6 +163,7 @@ impl SerialBrokerApp {
             config,
             config_dirty: false,
             last_config_save: Instant::now(),
+            deleted_session_ids: Vec::new(),
             active_session_idx: None,
             adhoc_profile: SessionProfile {
                 name: "Quick Connect".to_string(),
@@ -283,7 +285,8 @@ impl SerialBrokerApp {
         if was_active && self.session.is_connected() {
             self.disconnect();
         }
-        self.config.sessions.remove(idx);
+        let removed = self.config.sessions.remove(idx);
+        self.deleted_session_ids.push(removed.id);
         match self.active_session_idx {
             Some(cur) if cur == idx => {
                 self.active_session_idx = None;
@@ -322,8 +325,10 @@ impl SerialBrokerApp {
             return;
         }
         if let Some(ref path) = self.config_path {
-            if let Err(e) = save_config_atomic(path, &self.config) {
+            if let Err(e) = save_config_atomic(path, &self.config, &self.deleted_session_ids) {
                 self.toasts.error(format!("Config save failed: {e}"));
+            } else {
+                self.deleted_session_ids.clear();
             }
         }
         self.config_dirty = false;
@@ -409,10 +414,7 @@ impl SerialBrokerApp {
 
     /// Toggle a saved virtual port by ID (auto-connects if disconnected).
     pub fn toggle_saved_virtual_port(&mut self, id: &str) {
-        let is_active = matches!(
-            self.session.vport_state(id),
-            VirtualPortRuntime::Active { .. }
-        );
+        let is_active = self.session.is_vport_active(id);
 
         if is_active {
             self.session
@@ -431,6 +433,10 @@ impl SerialBrokerApp {
                 if let Err(e) = self.connect() {
                     self.toasts
                         .error(format!("Connect failed before activating '{id}': {e}"));
+                    return;
+                }
+                // `connect()` may have already auto-activated this virtual port.
+                if self.session.is_vport_active(id) {
                     return;
                 }
             }
@@ -553,7 +559,8 @@ impl SerialBrokerApp {
         removed
     }
 
-    /// Suggest the next free TCP port starting at 2999.
+    /// Suggest the next truly free TCP port on `127.0.0.1` starting at 2999
+    /// (safe across multiple concurrent SerialBroker instances).
     pub fn suggest_free_tcp_port(&self) -> u16 {
         let used: Vec<u16> = self
             .current_profile()
@@ -565,7 +572,7 @@ impl SerialBrokerApp {
             })
             .collect();
         for port in 2999..=65535 {
-            if !used.contains(&port) {
+            if !used.contains(&port) && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
                 return port;
             }
         }
