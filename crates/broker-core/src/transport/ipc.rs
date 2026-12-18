@@ -50,6 +50,10 @@ impl IpcAuthPolicy {
 pub enum BoundEndpoint {
     TcpLoopback(SocketAddr),
     UnixSocket(PathBuf),
+    UnixPty {
+        slave_path: PathBuf,
+        symlink_path: Option<PathBuf>,
+    },
 }
 
 // ── IpcServer ─────────────────────────────────────────────────────────────────
@@ -118,9 +122,41 @@ impl IpcServer {
                     ));
                 }
             }
-            VirtualPortKind::UnixPty { .. } | VirtualPortKind::NamedPipe { .. } => {
+            VirtualPortKind::UnixPty { ref symlink_path } => {
+                #[cfg(unix)]
+                {
+                    let _ = auth;
+                    let bridge = crate::transport::pty::spawn_unix_pty(
+                        spec.clone(),
+                        symlink_path.clone(),
+                        handle,
+                        shutdown_rx,
+                    )?;
+                    tracing::info!(
+                        port_id = %spec.id,
+                        slave = %bridge.slave_path.display(),
+                        symlink = ?bridge.symlink_path,
+                        "IPC Unix PTY virtual port bound"
+                    );
+                    (
+                        BoundEndpoint::UnixPty {
+                            slave_path: bridge.slave_path,
+                            symlink_path: bridge.symlink_path,
+                        },
+                        Some(bridge.task),
+                    )
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (symlink_path, handle, auth, shutdown_rx);
+                    return Err(BrokerError::Unsupported(
+                        "UnixPty is only supported on Unix platforms".to_string(),
+                    ));
+                }
+            }
+            VirtualPortKind::NamedPipe { .. } => {
                 return Err(BrokerError::Unsupported(
-                    "UnixPty/NamedPipe IPC transport is not implemented in IpcServer".to_string(),
+                    "NamedPipe IPC transport is not implemented in IpcServer".to_string(),
                 ));
             }
         };
@@ -146,8 +182,17 @@ impl IpcServer {
         if let Some(task) = self.accept_task.take() {
             let _ = task.await;
         }
-        if let BoundEndpoint::UnixSocket(ref path) = self.endpoint {
-            let _ = std::fs::remove_file(path);
+        match &self.endpoint {
+            BoundEndpoint::UnixSocket(path) => {
+                let _ = std::fs::remove_file(path);
+            }
+            BoundEndpoint::UnixPty {
+                symlink_path: Some(link),
+                ..
+            } => {
+                let _ = std::fs::remove_file(link);
+            }
+            _ => {}
         }
     }
 }
@@ -156,8 +201,17 @@ impl Drop for IpcServer {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         #[cfg(unix)]
-        if let BoundEndpoint::UnixSocket(ref path) = self.endpoint {
-            let _ = std::fs::remove_file(path);
+        match &self.endpoint {
+            BoundEndpoint::UnixSocket(path) => {
+                let _ = std::fs::remove_file(path);
+            }
+            BoundEndpoint::UnixPty {
+                symlink_path: Some(link),
+                ..
+            } => {
+                let _ = std::fs::remove_file(link);
+            }
+            _ => {}
         }
     }
 }

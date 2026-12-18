@@ -249,3 +249,12 @@ This cost is disproportionate for a v1.0 local-first tool whose primary Windows 
 - **Neutral:**
   - The `SerialTransport` trait ensures that if a native Windows PTY solution emerges, it can be added as a new transport implementation without changing core logic.
   - The decision is reversible: a future version can add a driver without breaking the existing API contract.
+
+---
+
+## ADR-006: User Config Persistence vs. Ephemeral-by-Default
+
+- **Status:** Accepted
+- **Context:** Users need PuTTY-style saved serial sessions, persistent virtual port definitions (so disconnecting does not erase them), and UI layout preferences across restarts.
+- **Decision:** Persist user-authored configuration as atomic JSON (`$XDG_CONFIG_HOME/serialbroker/gui.json`, mode `0600` on Unix) with forward schema migrations and `.bak` recovery on corruption. Sudo passwords are **never** persisted, and virtual port session tokens are omitted unless the user explicitly opts in (`remember_token`).
+- **Consequences:** This does **not** violate *Ephemeral-by-Default*: all runtime OS resources (sockets, PTYs, symlinks, lockfiles, termios snapshots) remain strictly ephemeral and managed by `SessionGuard`.

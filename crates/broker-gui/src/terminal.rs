@@ -78,6 +78,7 @@ impl LineEnding {
     }
 
     /// Human-readable label for UI selectors.
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             LineEnding::Cr => "CR (\\r)",
@@ -165,6 +166,7 @@ impl TerminalBuffer {
     }
 
     /// Current horizontal cursor column on the active line.
+    #[allow(dead_code)]
     pub fn cursor_col(&self) -> usize {
         self.cursor_col
     }

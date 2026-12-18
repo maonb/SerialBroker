@@ -1,0 +1,441 @@
+//! Central workspace: Welcome view (when disconnected & empty) and VT100 Terminal pane.
+
+use crate::app::{ActiveDialog, SerialBrokerApp};
+use crate::commands::GuiCommand;
+use crate::terminal::{
+    encode_terminal_event, normalize_paste_bytes, LineEnding, TermPos, TerminalBuffer,
+    TerminalInputAction, TERMINAL_BG,
+};
+use eframe::egui;
+
+/// Render the central workspace (Welcome view or live VT100 terminal).
+pub fn render_central_workspace(ctx: &egui::Context, app: &mut SerialBrokerApp) {
+    egui::CentralPanel::default().show(ctx, |ui| {
+        if app.config.ui.mock_mode {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgb(72, 50, 12))
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgb(210, 153, 34),
+                ))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(245, 200, 80),
+                            "MOCK MODE ACTIVE — using simulated loopback instead of real UART hardware.",
+                        );
+                        if ui.small_button("Disable Mock Mode").clicked() {
+                            if app.session.is_connected() {
+                                app.disconnect();
+                            }
+                            app.config.ui.mock_mode = false;
+                            app.toasts.info("Switched to real hardware UART mode");
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+
+        let show_welcome = !app.session.is_connected()
+            && app.session.terminal.line_count() <= 1
+            && app.session.terminal.plain_text().trim().is_empty();
+
+        if show_welcome {
+            render_welcome_view(ui, app);
+        } else {
+            render_terminal_pane(ctx, ui, app);
+        }
+    });
+}
+
+fn render_welcome_view(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
+    ui.add_space(16.0);
+    ui.heading("Welcome to SerialBroker");
+    ui.label("Double-click a saved session or quick-connect to a detected serial port.");
+    ui.add_space(16.0);
+
+    let mut connect_session_idx: Option<usize> = None;
+    let mut edit_session_idx: Option<usize> = None;
+    let mut delete_session_idx: Option<usize> = None;
+    let mut quick_connect_port: Option<(String, Option<String>)> = None;
+
+    ui.columns(3, |cols| {
+        // Column 1: Saved Sessions
+        cols[0].group(|ui| {
+            ui.strong("Saved Sessions");
+            ui.separator();
+            if app.config.sessions.is_empty() {
+                ui.label("No saved sessions yet.");
+                if ui.button("+ Create First Session").clicked() {
+                    app.pending_command = Some(GuiCommand::NewSession);
+                }
+            } else {
+                for (idx, sess) in app.config.sessions.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let c = egui::Color32::from_rgb(
+                            sess.color_tag[0],
+                            sess.color_tag[1],
+                            sess.color_tag[2],
+                        );
+                        ui.colored_label(c, "■");
+                        if ui.button(&sess.name).clicked() {
+                            connect_session_idx = Some(idx);
+                        }
+                        if ui.small_button("Edit").clicked() {
+                            edit_session_idx = Some(idx);
+                        }
+                        if ui.small_button("Del").clicked() {
+                            delete_session_idx = Some(idx);
+                        }
+                    });
+                    ui.small(format!(
+                        "  {} · {} ({} vports)",
+                        sess.port_path,
+                        sess.baud_rate,
+                        sess.virtual_ports.len()
+                    ));
+                    ui.add_space(4.0);
+                }
+            }
+        });
+
+        // Column 2: Detected Ports
+        cols[1].group(|ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Detected Ports");
+                if ui.small_button("Refresh").clicked() {
+                    app.refresh_ports();
+                }
+            });
+            ui.separator();
+            let mut shown = 0;
+            for port in &app.scanned_ports {
+                let is_legacy = port.port_name.starts_with("/dev/ttyS")
+                    && port.adapter_hint.is_none()
+                    && port.stable_id.is_none();
+                if is_legacy && !app.config.ui.show_legacy_ports {
+                    continue;
+                }
+                shown += 1;
+                let label = if let Some(ref hint) = port.adapter_hint {
+                    format!("{hint} ({})", port.port_name)
+                } else {
+                    port.port_name.clone()
+                };
+                if ui.button(label).clicked() {
+                    quick_connect_port = Some((port.port_name.clone(), port.stable_id.clone()));
+                }
+            }
+            if shown == 0 {
+                ui.label("No USB/serial adapters detected.");
+            }
+        });
+
+        // Column 3: Get Started & Shortcuts
+        cols[2].group(|ui| {
+            ui.strong("Quick Actions");
+            ui.separator();
+            if ui.button("New Session... (Ctrl+Shift+N)").clicked() {
+                app.pending_command = Some(GuiCommand::NewSession);
+            }
+            if ui.button("Command Palette (Ctrl+Shift+P)").clicked() {
+                app.pending_command = Some(GuiCommand::OpenCommandPalette);
+            }
+            if ui.button("Settings... (Ctrl+,)").clicked() {
+                app.pending_command = Some(GuiCommand::OpenSettings);
+            }
+            ui.add_space(8.0);
+            ui.small("Tip: Press F11 for distraction-free Focus Mode.");
+            ui.small("Tip: Virtual ports are saved per session and restored on reconnect.");
+        });
+    });
+
+    if let Some(idx) = connect_session_idx {
+        app.select_session(idx);
+        if let Err(e) = app.connect() {
+            app.toasts.error(format!("Connect failed: {e}"));
+        }
+    }
+    if let Some(idx) = edit_session_idx {
+        app.select_session(idx);
+        let draft = app.config.sessions[idx].clone();
+        app.dialog = Some(ActiveDialog::SessionEditor {
+            draft,
+            is_new: false,
+        });
+    }
+    if let Some(idx) = delete_session_idx {
+        app.delete_session(idx);
+    }
+    if let Some((path, stable)) = quick_connect_port {
+        app.active_session_idx = None;
+        app.adhoc_profile.port_path = path;
+        app.adhoc_profile.stable_id = stable;
+        if let Err(e) = app.connect() {
+            app.toasts.error(format!("Connect failed: {e}"));
+        }
+    }
+}
+
+fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
+    let terminal_id = ui.make_persistent_id("serial_terminal_pane");
+    let should_auto_focus = app.focus_terminal_next_frame
+        || (app.session.is_connected()
+            && app.dialog.is_none()
+            && ctx.memory(|m| m.focused().is_none() && !m.any_popup_open()));
+    if should_auto_focus {
+        app.focus_terminal_next_frame = false;
+        ctx.memory_mut(|m| m.request_focus(terminal_id));
+    }
+    let is_focused = ctx.memory(|m| m.has_focus(terminal_id));
+    app.terminal_focused = is_focused;
+
+    let profile = app.current_profile().clone();
+    let tag_color = egui::Color32::from_rgb(
+        profile.color_tag[0],
+        profile.color_tag[1],
+        profile.color_tag[2],
+    );
+    let border_color = if is_focused {
+        tag_color
+    } else {
+        egui::Color32::from_rgb(48, 54, 61)
+    };
+
+    let font_size = 13.5_f32;
+    let font_id = egui::FontId::monospace(font_size);
+    let (char_width, row_height) = ui.fonts(|f| {
+        (
+            f.glyph_width(&font_id, 'M').max(1.0),
+            f.row_height(&font_id).max(12.0),
+        )
+    });
+    let total_rows = app.session.terminal.line_count().max(1);
+
+    // Compact terminal header bar (never overlaps UART text)
+    ui.horizontal(|ui| {
+        if is_focused {
+            ui.colored_label(
+                egui::Color32::from_rgb(56, 189, 248),
+                "● Terminal Ready (type directly)",
+            );
+        } else {
+            ui.label("Click terminal to type");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Clear").clicked() {
+                app.session.terminal.clear();
+            }
+            if ui.small_button("Paste").clicked() {
+                request_terminal_paste(app, ctx, terminal_id);
+            }
+            if ui.small_button("Copy").clicked() {
+                copy_terminal_to_clipboard(app, ctx, false);
+            }
+            ui.checkbox(&mut app.auto_scroll, "Auto-scroll");
+            let mut echo = app.current_profile().local_echo;
+            if ui.checkbox(&mut echo, "Echo").changed() {
+                app.current_profile_mut().local_echo = echo;
+            }
+            ui.small(format!("Ln {}", app.session.terminal.line_count()));
+        });
+    });
+
+    let mut first_row_top = ui.cursor().top();
+    let mut content_left = ui.cursor().left();
+    let mut visible_start = 0usize;
+
+    let scroll_out = egui::Frame::NONE
+        .fill(TERMINAL_BG)
+        .stroke(egui::Stroke::new(1.5_f32, border_color))
+        .corner_radius(4.0)
+        .inner_margin(8.0)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("terminal_scroll")
+                .auto_shrink([false, false])
+                .stick_to_bottom(app.auto_scroll)
+                .show_rows(ui, row_height, total_rows, |ui, row_range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    visible_start = row_range.start;
+                    first_row_top = ui.cursor().top();
+                    content_left = ui.cursor().left();
+                    for row_idx in row_range {
+                        let job = app
+                            .session
+                            .terminal
+                            .build_row_layout_job(row_idx, font_size, is_focused);
+                        ui.add(
+                            egui::Label::new(job)
+                                .selectable(false)
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
+                })
+        })
+        .inner;
+
+    let term_rect = scroll_out.inner_rect;
+
+    let pos_to_term = |p: egui::Pos2, term: &TerminalBuffer| -> TermPos {
+        let rel_row = ((p.y - first_row_top) / row_height).floor() as isize;
+        let row = (visible_start as isize + rel_row).clamp(0, (total_rows - 1) as isize) as usize;
+        let col = ((p.x - content_left).max(0.0) / char_width).round() as usize;
+        TermPos {
+            row,
+            col: col.min(term.row_len(row)),
+        }
+    };
+
+    let term_interact = ui.interact(term_rect, terminal_id, egui::Sense::click_and_drag());
+    if term_interact.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::Text);
+    }
+
+    if term_interact.triple_clicked() {
+        if let Some(ptr) = term_interact.interact_pointer_pos() {
+            let p = pos_to_term(ptr, &app.session.terminal);
+            app.session.terminal.select_line(p.row);
+            app.drag_anchor = None;
+            ctx.memory_mut(|m| m.request_focus(terminal_id));
+            app.terminal_focused = true;
+        }
+    } else if term_interact.double_clicked() {
+        if let Some(ptr) = term_interact.interact_pointer_pos() {
+            let p = pos_to_term(ptr, &app.session.terminal);
+            app.session.terminal.select_word_at(p);
+            app.drag_anchor = None;
+            ctx.memory_mut(|m| m.request_focus(terminal_id));
+            app.terminal_focused = true;
+        }
+    } else if term_interact.drag_started_by(egui::PointerButton::Primary) {
+        if let Some(ptr) = term_interact.interact_pointer_pos() {
+            let p = pos_to_term(ptr, &app.session.terminal);
+            app.drag_anchor = Some(p);
+            app.session.terminal.set_selection(p, p);
+            ctx.memory_mut(|m| m.request_focus(terminal_id));
+            app.terminal_focused = true;
+        }
+    } else if term_interact.dragged_by(egui::PointerButton::Primary) {
+        if let (Some(anchor), Some(ptr)) = (app.drag_anchor, term_interact.interact_pointer_pos()) {
+            let head = pos_to_term(ptr, &app.session.terminal);
+            app.session.terminal.set_selection(anchor, head);
+        }
+    } else if term_interact.clicked() {
+        app.session.terminal.clear_selection();
+        ctx.memory_mut(|m| m.request_focus(terminal_id));
+        app.terminal_focused = true;
+    }
+
+    if term_interact.drag_stopped() {
+        app.drag_anchor = None;
+    }
+
+    if term_interact.clicked_by(egui::PointerButton::Middle) {
+        request_terminal_paste(app, ctx, terminal_id);
+    }
+
+    term_interact.context_menu(|ui| {
+        let has_sel = app.session.terminal.has_selection();
+        if ui
+            .add_enabled(has_sel, egui::Button::new("Copy (Ctrl+Shift+C)"))
+            .clicked()
+        {
+            copy_terminal_to_clipboard(app, ctx, false);
+            ui.close_menu();
+        }
+        if ui.button("Paste (Ctrl+V / Shift+Insert)").clicked() {
+            request_terminal_paste(app, ctx, terminal_id);
+            ui.close_menu();
+        }
+        if ui.button("Select All (Ctrl+Shift+A)").clicked() {
+            app.session.terminal.select_all();
+            ui.close_menu();
+        }
+        if ui.button("Copy All").clicked() {
+            copy_terminal_to_clipboard(app, ctx, true);
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("Clear Terminal").clicked() {
+            app.session.terminal.clear();
+            ui.close_menu();
+        }
+    });
+
+    let line_ending: LineEnding = app.current_profile().line_ending.into();
+    let events = ctx.input(|i| i.events.clone());
+    let mods = ctx.input(|i| i.modifiers);
+    let mut paste_consumed = false;
+
+    if app.pending_paste {
+        for ev in &events {
+            if let egui::Event::Paste(text) = ev {
+                app.pending_paste = false;
+                paste_consumed = true;
+                let bytes = normalize_paste_bytes(text, line_ending);
+                if let Err(e) = app.send_raw_bytes(&bytes) {
+                    app.toasts.warn(format!("Not connected: {e}"));
+                }
+                break;
+            }
+        }
+    }
+
+    if app.terminal_focused {
+        ctx.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                terminal_id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        for ev in &events {
+            if paste_consumed && matches!(ev, egui::Event::Paste(_)) {
+                continue;
+            }
+            match encode_terminal_event(ev, mods, line_ending) {
+                TerminalInputAction::SendBytes(bytes) => {
+                    if let Err(e) = app.send_raw_bytes(&bytes) {
+                        app.toasts.warn(format!("Not connected: {e}"));
+                    }
+                }
+                TerminalInputAction::CopyToClipboard => {
+                    copy_terminal_to_clipboard(app, ctx, false);
+                }
+                TerminalInputAction::RequestPaste => {
+                    request_terminal_paste(app, ctx, terminal_id);
+                }
+                TerminalInputAction::SelectAll => {
+                    app.session.terminal.select_all();
+                }
+                TerminalInputAction::None => {}
+            }
+        }
+    }
+}
+
+fn copy_terminal_to_clipboard(app: &mut SerialBrokerApp, ctx: &egui::Context, force_all: bool) {
+    if !force_all {
+        if let Some(selected) = app.session.terminal.selected_text() {
+            ctx.copy_text(selected);
+            app.toasts.info("Copied selection to clipboard");
+            return;
+        }
+    }
+    ctx.copy_text(app.session.terminal.plain_text());
+    app.toasts.info("Copied terminal output to clipboard");
+}
+
+fn request_terminal_paste(app: &mut SerialBrokerApp, ctx: &egui::Context, terminal_id: egui::Id) {
+    app.pending_paste = true;
+    ctx.memory_mut(|m| m.request_focus(terminal_id));
+    app.terminal_focused = true;
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+}

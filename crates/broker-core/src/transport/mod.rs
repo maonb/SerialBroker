@@ -2,6 +2,7 @@
 
 pub mod ipc;
 pub mod mock;
+pub mod pty;
 pub mod scanner;
 pub mod serial;
 

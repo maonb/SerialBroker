@@ -1,5 +1,7 @@
 // crates/broker-core/src/platform/mod.rs
 
+pub mod privilege;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

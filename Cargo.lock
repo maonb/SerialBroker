@@ -585,6 +585,8 @@ dependencies = [
  "clap",
  "eframe",
  "egui",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

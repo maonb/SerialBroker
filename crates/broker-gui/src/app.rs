@@ -1,0 +1,986 @@
+//! Main application coordinator (`SerialBrokerApp`).
+
+use crate::commands::GuiCommand;
+use crate::config::{
+    default_config_path, load_config, save_config_atomic, AppConfig, FramingChoice,
+    LineEndingChoice, RailTab, SavedVirtualPort, SessionProfile,
+};
+use crate::session::{ConnectionSession, DisplayFormat, GuiLogEntry, VirtualPortRuntime};
+use crate::terminal::{LineEnding, TermPos};
+use crate::toast::ToastManager;
+use crate::ui;
+use broker_core::diagnostics::export_diagnostic_bundle;
+use broker_core::transport::scanner::{scan_os_ports, ScannedPort};
+#[cfg(test)]
+use broker_core::VirtualPortSpec;
+use broker_core::{
+    BrokerCommand, BrokerError, BrokerEvent, DataBits, FlowControl, Parity, PortConfig, StopBits,
+    VirtualPortKind,
+};
+use eframe::egui;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// Minimum frames per second for UI updates.
+pub const MIN_FPS: u32 = 30;
+
+/// Maximum frames per second for UI updates.
+pub const MAX_FPS: u32 = 60;
+
+/// Maximum events to process per frame to prevent UI stalls.
+pub const MAX_EVENTS_PER_FRAME: usize = 256;
+
+/// Clamp FPS value to the valid range [MIN_FPS, MAX_FPS].
+pub fn clamp_fps(fps: u32) -> u32 {
+    fps.clamp(MIN_FPS, MAX_FPS)
+}
+
+/// Calculate frame interval duration for the given FPS.
+pub fn frame_interval(fps: u32) -> Duration {
+    Duration::from_secs_f64(1.0 / clamp_fps(fps) as f64)
+}
+
+impl From<LineEndingChoice> for LineEnding {
+    fn from(c: LineEndingChoice) -> Self {
+        match c {
+            LineEndingChoice::Cr => LineEnding::Cr,
+            LineEndingChoice::Lf => LineEnding::Lf,
+            LineEndingChoice::CrLf => LineEnding::CrLf,
+        }
+    }
+}
+
+impl From<LineEnding> for LineEndingChoice {
+    fn from(e: LineEnding) -> Self {
+        match e {
+            LineEnding::Cr => LineEndingChoice::Cr,
+            LineEnding::Lf => LineEndingChoice::Lf,
+            LineEnding::CrLf => LineEndingChoice::CrLf,
+        }
+    }
+}
+
+/// Transport kind selector inside the Virtual Port Editor dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VportTransportKind {
+    Pty,
+    Tcp,
+    UnixSocket,
+}
+
+/// Privilege escalation mode in the sudo dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivilegeMode {
+    TempAcl,
+    PermanentDialout,
+}
+
+/// Active modal dialog state.
+#[derive(Debug, Clone)]
+pub enum ActiveDialog {
+    SessionEditor {
+        draft: SessionProfile,
+        is_new: bool,
+    },
+    VportEditor {
+        draft: SavedVirtualPort,
+        transport: VportTransportKind,
+        pty_symlink: String,
+        tcp_port: u16,
+        unix_path: String,
+        token_input: String,
+        editing_index: Option<usize>,
+    },
+    PrivilegePrompt {
+        device: String,
+        mode: PrivilegeMode,
+        password: String,
+        use_pkexec: bool,
+        error: Option<String>,
+        attempts: u8,
+    },
+    Settings,
+    CommandPalette {
+        query: String,
+    },
+}
+
+/// Main application state for SerialBroker GUI.
+pub struct SerialBrokerApp {
+    pub runtime: Option<tokio::runtime::Runtime>,
+    pub config_path: Option<PathBuf>,
+    pub config: AppConfig,
+    pub config_dirty: bool,
+    pub last_config_save: Instant,
+
+    /// Index of the currently selected session in `config.sessions` (if any).
+    pub active_session_idx: Option<usize>,
+    /// Quick-connect / ad-hoc port settings when no saved session is active.
+    pub adhoc_profile: SessionProfile,
+
+    /// Live connection runtime state.
+    pub session: ConnectionSession,
+
+    /// Scanned OS serial ports.
+    pub scanned_ports: Vec<ScannedPort>,
+    pub last_port_scan: Instant,
+    pub session_filter: String,
+
+    /// Terminal UI interaction state.
+    pub auto_scroll: bool,
+    pub terminal_focused: bool,
+    pub focus_terminal_next_frame: bool,
+    pub drag_anchor: Option<TermPos>,
+    pub pending_paste: bool,
+    pub focus_mode: bool,
+
+    /// Send bar input state.
+    pub send_input: String,
+
+    /// Packet Log display state.
+    pub display_format: DisplayFormat,
+    pub filter_text: String,
+
+    /// Toasts and Event Log.
+    pub toasts: ToastManager,
+
+    /// Active modal dialog (if any).
+    pub dialog: Option<ActiveDialog>,
+
+    /// Pending command queued from menu/palette/shortcuts.
+    pub pending_command: Option<GuiCommand>,
+}
+
+impl SerialBrokerApp {
+    /// Create a new headless app instance for testing (does not touch disk config).
+    pub fn new_headless(fps: u32) -> Self {
+        let mut config = AppConfig::default();
+        config.ui.target_fps = clamp_fps(fps);
+        Self {
+            runtime: None,
+            config_path: None,
+            config,
+            config_dirty: false,
+            last_config_save: Instant::now(),
+            active_session_idx: None,
+            adhoc_profile: SessionProfile {
+                name: "Quick Connect".to_string(),
+                port_path: String::new(),
+                ..SessionProfile::default()
+            },
+            session: ConnectionSession::new(),
+            scanned_ports: Vec::new(),
+            last_port_scan: Instant::now(),
+            session_filter: String::new(),
+            auto_scroll: true,
+            terminal_focused: false,
+            focus_terminal_next_frame: false,
+            drag_anchor: None,
+            pending_paste: false,
+            focus_mode: false,
+            send_input: String::new(),
+            display_format: DisplayFormat::Raw,
+            filter_text: String::new(),
+            toasts: ToastManager::new(),
+            dialog: None,
+            pending_command: None,
+        }
+    }
+
+    /// Create a live GUI app instance backed by a multi-threaded Tokio runtime.
+    pub fn new_live(
+        fps: u32,
+        mock_mode: bool,
+        initial_session: Option<String>,
+    ) -> Result<Self, BrokerError> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(BrokerError::Io)?;
+
+        let mut app = Self::new_headless(fps);
+        app.runtime = Some(rt);
+
+        let cfg_path = default_config_path();
+        let (mut loaded_cfg, warn) = load_config(&cfg_path);
+        // Mock mode is strictly per-run (CLI `--mock` only), never loaded from disk.
+        loaded_cfg.ui.mock_mode = mock_mode;
+        loaded_cfg.ui.target_fps = clamp_fps(loaded_cfg.ui.target_fps);
+        app.config = loaded_cfg;
+        app.config_path = Some(cfg_path);
+        if let Some(msg) = warn {
+            app.toasts.warn(msg);
+        }
+
+        if let Ok(ports) = scan_os_ports() {
+            app.scanned_ports = ports;
+        }
+
+        // Restore last selected session if available
+        if let Some(ref last_id) = app.config.last_session_id {
+            if let Some(pos) = app.config.sessions.iter().position(|s| &s.id == last_id) {
+                app.active_session_idx = Some(pos);
+            }
+        }
+
+        if mock_mode {
+            app.adhoc_profile.port_path = "mock0".to_string();
+            app.toasts.info("Ready (Mock Mode)");
+        } else if let Some(first) = app.scanned_ports.first() {
+            app.adhoc_profile.port_path = first.port_name.clone();
+            app.adhoc_profile.stable_id = first.stable_id.clone();
+        }
+
+        // Auto-connect if requested via CLI --session or profile.auto_connect
+        if let Some(name) = initial_session {
+            if let Some(pos) = app
+                .config
+                .sessions
+                .iter()
+                .position(|s| s.name.eq_ignore_ascii_case(&name))
+            {
+                app.select_session(pos);
+                let _ = app.connect();
+            } else {
+                app.toasts.warn(format!("Session '{}' not found", name));
+            }
+        } else if let Some(pos) = app.config.sessions.iter().position(|s| s.auto_connect) {
+            app.select_session(pos);
+            let _ = app.connect();
+        }
+
+        Ok(app)
+    }
+
+    /// Access the currently active `SessionProfile` (either saved or ad-hoc).
+    pub fn current_profile(&self) -> &SessionProfile {
+        if let Some(idx) = self.active_session_idx {
+            if let Some(s) = self.config.sessions.get(idx) {
+                return s;
+            }
+        }
+        &self.adhoc_profile
+    }
+
+    /// Mutably access the currently active `SessionProfile`.
+    pub fn current_profile_mut(&mut self) -> &mut SessionProfile {
+        if let Some(idx) = self.active_session_idx {
+            if idx < self.config.sessions.len() {
+                self.config_dirty = true;
+                return &mut self.config.sessions[idx];
+            }
+        }
+        &mut self.adhoc_profile
+    }
+
+    /// Delete a saved session by index, disconnecting if it was active.
+    pub fn delete_session(&mut self, idx: usize) {
+        if idx >= self.config.sessions.len() {
+            return;
+        }
+        let removed_name = self.config.sessions[idx].name.clone();
+        let was_active = self.active_session_idx == Some(idx);
+        if was_active && self.session.is_connected() {
+            self.disconnect();
+        }
+        self.config.sessions.remove(idx);
+        match self.active_session_idx {
+            Some(cur) if cur == idx => {
+                self.active_session_idx = None;
+                self.config.last_session_id = None;
+            }
+            Some(cur) if cur > idx => {
+                self.active_session_idx = Some(cur - 1);
+            }
+            _ => {}
+        }
+        self.mark_config_dirty();
+        self.toasts
+            .info(format!("Deleted session '{removed_name}'"));
+    }
+
+    /// Select a saved session by index.
+    pub fn select_session(&mut self, idx: usize) {
+        if idx < self.config.sessions.len() {
+            self.active_session_idx = Some(idx);
+            self.config.last_session_id = Some(self.config.sessions[idx].id.clone());
+            self.config_dirty = true;
+        }
+    }
+
+    /// Mark config dirty so it will be saved atomically (debounced to 1s).
+    pub fn mark_config_dirty(&mut self) {
+        self.config_dirty = true;
+    }
+
+    /// Persist config if dirty and debounce window elapsed (or `force == true`).
+    pub fn maybe_save_config(&mut self, force: bool) {
+        if !self.config_dirty {
+            return;
+        }
+        if !force && self.last_config_save.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        if let Some(ref path) = self.config_path {
+            if let Err(e) = save_config_atomic(path, &self.config) {
+                self.toasts.error(format!("Config save failed: {e}"));
+            }
+        }
+        self.config_dirty = false;
+        self.last_config_save = Instant::now();
+    }
+
+    /// Refresh OS serial port list.
+    pub fn refresh_ports(&mut self) {
+        match scan_os_ports() {
+            Ok(ports) => {
+                let count = ports.len();
+                self.scanned_ports = ports;
+                self.toasts.info(format!("Found {count} serial port(s)"));
+            }
+            Err(e) => {
+                self.toasts.error(format!("Port scan failed: {e}"));
+            }
+        }
+    }
+
+    /// Connect using the current profile and auto-activate saved virtual ports.
+    pub fn connect(&mut self) -> Result<(), BrokerError> {
+        let rt = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| BrokerError::Transport("Tokio runtime not initialized".to_string()))?;
+
+        let mock_mode = self.config.ui.mock_mode;
+        let profile = self.current_profile().clone();
+        let override_port = if mock_mode && profile.effective_port_path().trim().is_empty() {
+            Some("mock0")
+        } else {
+            None
+        };
+        let cfg: PortConfig = profile.to_port_config(override_port);
+        let port_label = cfg.port_name.clone();
+        let baud = cfg.baud_rate;
+
+        if let Err(err) = self.session.connect(rt, cfg, mock_mode) {
+            if matches!(err, BrokerError::PermissionDenied(_)) {
+                self.open_privilege_prompt(port_label);
+            }
+            return Err(err);
+        }
+        self.focus_terminal_next_frame = true;
+
+        let msg = if mock_mode {
+            format!("Connected (Mock): {port_label} @ {baud}")
+        } else {
+            format!("Connected: {port_label} @ {baud}")
+        };
+        self.toasts.success(msg.clone());
+        self.session.push_log(GuiLogEntry {
+            seq: 0,
+            text: msg,
+            payload: None,
+        });
+
+        // Auto-activate saved virtual ports marked auto_activate or was_active
+        let saved_vports = self.current_profile().virtual_ports.clone();
+        if !saved_vports.is_empty() {
+            if let Some(ref rt) = self.runtime {
+                let results = self.session.activate_saved_vports(rt, &saved_vports);
+                for (id, res) in results {
+                    match res {
+                        Ok(ep) => self
+                            .toasts
+                            .info(format!("Virtual port '{id}' active at {ep}")),
+                        Err(e) => self.toasts.warn(format!("Virtual port '{id}' failed: {e}")),
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Gracefully disconnect while preserving all saved virtual port definitions.
+    pub fn disconnect(&mut self) {
+        self.session.disconnect(self.runtime.as_ref());
+        self.toasts.info("Disconnected");
+    }
+
+    /// Toggle a saved virtual port by ID (auto-connects if disconnected).
+    pub fn toggle_saved_virtual_port(&mut self, id: &str) {
+        let is_active = matches!(
+            self.session.vport_state(id),
+            VirtualPortRuntime::Active { .. }
+        );
+
+        if is_active {
+            self.session
+                .deactivate_virtual_port(self.runtime.as_ref(), id);
+            if let Some(vp) = self
+                .current_profile_mut()
+                .virtual_ports
+                .iter_mut()
+                .find(|v| v.id == id)
+            {
+                vp.was_active = false;
+            }
+            self.toasts.info(format!("Deactivated virtual port '{id}'"));
+        } else {
+            if !self.session.is_connected() {
+                if let Err(e) = self.connect() {
+                    self.toasts
+                        .error(format!("Connect failed before activating '{id}': {e}"));
+                    return;
+                }
+            }
+            let vp_opt = self
+                .current_profile()
+                .virtual_ports
+                .iter()
+                .find(|v| v.id == id)
+                .cloned();
+            if let Some(vp) = vp_opt {
+                if let Some(ref rt) = self.runtime {
+                    match self
+                        .session
+                        .activate_virtual_port(rt, vp.to_spec(), vp.token.clone())
+                    {
+                        Ok(ep) => {
+                            if let Some(v) = self
+                                .current_profile_mut()
+                                .virtual_ports
+                                .iter_mut()
+                                .find(|v| v.id == id)
+                            {
+                                v.was_active = true;
+                            }
+                            self.toasts
+                                .success(format!("Virtual port '{id}' active at {ep}"));
+                        }
+                        Err(e) => {
+                            self.toasts.error(format!("Activate '{id}' failed: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Activate all saved virtual ports for the current session.
+    pub fn activate_all_vports(&mut self) {
+        let ids: Vec<String> = self
+            .current_profile()
+            .virtual_ports
+            .iter()
+            .map(|v| v.id.clone())
+            .collect();
+        for id in ids {
+            if !matches!(
+                self.session.vport_state(&id),
+                VirtualPortRuntime::Active { .. }
+            ) {
+                self.toggle_saved_virtual_port(&id);
+            }
+        }
+    }
+
+    /// Deactivate all active virtual ports for the current session.
+    pub fn deactivate_all_vports(&mut self) {
+        let ids: Vec<String> = self
+            .current_profile()
+            .virtual_ports
+            .iter()
+            .map(|v| v.id.clone())
+            .collect();
+        for id in ids {
+            if matches!(
+                self.session.vport_state(&id),
+                VirtualPortRuntime::Active { .. }
+            ) {
+                self.toggle_saved_virtual_port(&id);
+            }
+        }
+    }
+
+    /// Add or update a saved virtual port definition on the current profile.
+    pub fn upsert_saved_vport(
+        &mut self,
+        vp: SavedVirtualPort,
+        editing_index: Option<usize>,
+    ) -> Result<(), BrokerError> {
+        if vp.id.trim().is_empty() {
+            return Err(BrokerError::InvalidConfig(
+                "Virtual port ID cannot be empty".to_string(),
+            ));
+        }
+        let dup = self
+            .current_profile()
+            .virtual_ports
+            .iter()
+            .enumerate()
+            .any(|(i, existing)| existing.id == vp.id && Some(i) != editing_index);
+        if dup {
+            return Err(BrokerError::InvalidConfig(format!(
+                "Virtual port ID '{}' already exists",
+                vp.id
+            )));
+        }
+
+        let profile = self.current_profile_mut();
+        if let Some(idx) = editing_index {
+            if idx < profile.virtual_ports.len() {
+                profile.virtual_ports[idx] = vp;
+            }
+        } else {
+            profile.virtual_ports.push(vp);
+        }
+        self.mark_config_dirty();
+        Ok(())
+    }
+
+    /// Remove a saved virtual port definition (and deactivate it if running).
+    pub fn delete_saved_vport(&mut self, id: &str) -> bool {
+        self.session
+            .deactivate_virtual_port(self.runtime.as_ref(), id);
+        let profile = self.current_profile_mut();
+        let before = profile.virtual_ports.len();
+        profile.virtual_ports.retain(|v| v.id != id);
+        let removed = profile.virtual_ports.len() < before;
+        if removed {
+            self.mark_config_dirty();
+        }
+        removed
+    }
+
+    /// Suggest the next free TCP port starting at 2999.
+    pub fn suggest_free_tcp_port(&self) -> u16 {
+        let used: Vec<u16> = self
+            .current_profile()
+            .virtual_ports
+            .iter()
+            .filter_map(|v| match v.kind {
+                VirtualPortKind::TcpLoopback { port } => Some(port),
+                _ => None,
+            })
+            .collect();
+        for port in 2999..=65535 {
+            if !used.contains(&port) {
+                return port;
+            }
+        }
+        8080
+    }
+
+    /// Send raw bytes through the active connection.
+    pub fn send_raw_bytes(&mut self, bytes: &[u8]) -> Result<usize, BrokerError> {
+        let local_echo = self.current_profile().local_echo;
+        self.session.send_raw_bytes(bytes, local_echo)
+    }
+
+    /// Update framing mode live on the active engine if connected.
+    pub fn apply_framing(&mut self, framing: FramingChoice) {
+        self.current_profile_mut().framing = framing;
+        if let Some(ref handle) = self.session.handle {
+            if let Err(e) =
+                handle.try_send_command(BrokerCommand::SetFraming(framing.into_framing_mode()))
+            {
+                self.toasts.error(format!("Set framing failed: {e}"));
+            }
+        }
+    }
+
+    /// Filtered and formatted packet log entries.
+    pub fn filtered_logs(&self) -> Vec<String> {
+        let filter_lower = self.filter_text.to_lowercase();
+        self.session
+            .logs
+            .iter()
+            .filter(|entry| {
+                if filter_lower.is_empty() {
+                    return true;
+                }
+                entry.text.to_lowercase().contains(&filter_lower)
+            })
+            .map(|entry| {
+                if let Some(ref payload) = entry.payload {
+                    format!(
+                        "{}: {}",
+                        entry.text,
+                        crate::session::format_payload(payload, self.display_format)
+                    )
+                } else {
+                    entry.text.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// Open the in-app sudo privilege escalation dialog for `device`.
+    pub fn open_privilege_prompt(&mut self, device: String) {
+        self.dialog = Some(ActiveDialog::PrivilegePrompt {
+            device,
+            mode: PrivilegeMode::TempAcl,
+            password: String::new(),
+            use_pkexec: false,
+            error: None,
+            attempts: 0,
+        });
+    }
+
+    /// Background 2-second port auto-refresh with hotplug toast notification.
+    fn poll_hotplug_ports(&mut self) {
+        if self.runtime.is_none() || self.last_port_scan.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_port_scan = Instant::now();
+        if let Ok(new_ports) = scan_os_ports() {
+            for p in &new_ports {
+                let is_legacy = p.port_name.starts_with("/dev/ttyS")
+                    && p.adapter_hint.is_none()
+                    && p.stable_id.is_none();
+                if is_legacy {
+                    continue;
+                }
+                let existed = self
+                    .scanned_ports
+                    .iter()
+                    .any(|old| old.port_name == p.port_name);
+                if !existed {
+                    let hint = p.adapter_hint.as_deref().unwrap_or("Serial");
+                    self.toasts
+                        .info(format!("Device plugged in: {} ({hint})", p.port_name));
+                }
+            }
+            self.scanned_ports = new_ports;
+        }
+    }
+
+    /// Execute a registered `GuiCommand`.
+    pub fn execute_command(&mut self, cmd: GuiCommand) {
+        match cmd {
+            GuiCommand::ToggleConnect => {
+                if self.session.is_connected() {
+                    self.disconnect();
+                } else if let Err(e) = self.connect() {
+                    self.toasts.error(format!("Connect failed: {e}"));
+                }
+            }
+            GuiCommand::NewSession => {
+                let mut draft = SessionProfile::default();
+                if let Some(first) = self.scanned_ports.first() {
+                    draft.port_path = first.port_name.clone();
+                    draft.stable_id = first.stable_id.clone();
+                }
+                self.dialog = Some(ActiveDialog::SessionEditor {
+                    draft,
+                    is_new: true,
+                });
+            }
+            GuiCommand::EditCurrentSession => {
+                let is_new = self.active_session_idx.is_none();
+                let draft = self.current_profile().clone();
+                self.dialog = Some(ActiveDialog::SessionEditor { draft, is_new });
+            }
+            GuiCommand::RefreshPorts => self.refresh_ports(),
+            GuiCommand::ToggleSidebar => {
+                self.config.ui.sidebar_open = !self.config.ui.sidebar_open;
+                self.mark_config_dirty();
+            }
+            GuiCommand::ToggleDock => {
+                self.config.ui.dock_open = !self.config.ui.dock_open;
+                self.mark_config_dirty();
+            }
+            GuiCommand::ToggleFocusMode => {
+                self.focus_mode = !self.focus_mode;
+            }
+            GuiCommand::OpenVirtualPorts => {
+                self.config.ui.active_rail = RailTab::VirtualPorts;
+                self.config.ui.sidebar_open = true;
+                self.mark_config_dirty();
+            }
+            GuiCommand::ActivateAllVports => self.activate_all_vports(),
+            GuiCommand::DeactivateAllVports => self.deactivate_all_vports(),
+            GuiCommand::ClearTerminal => {
+                self.session.terminal.clear();
+            }
+            GuiCommand::FixPermissions => {
+                let dev = self.current_profile().effective_port_path().to_string();
+                let target = if dev.is_empty() {
+                    "/dev/ttyUSB0".to_string()
+                } else {
+                    dev
+                };
+                self.open_privilege_prompt(target);
+            }
+            GuiCommand::OpenSettings => {
+                self.dialog = Some(ActiveDialog::Settings);
+            }
+            GuiCommand::ExportDiagnostics => {
+                let logs = self.filtered_logs();
+                let output_path = std::env::temp_dir().join("serialbroker_diagnostics.txt");
+                match export_diagnostic_bundle(&output_path, &logs) {
+                    Ok(path) => {
+                        self.toasts
+                            .success(format!("Diagnostics exported to {}", path.display()));
+                    }
+                    Err(e) => {
+                        self.toasts.error(format!("Export failed: {e}"));
+                    }
+                }
+            }
+            GuiCommand::OpenCommandPalette => {
+                self.dialog = Some(ActiveDialog::CommandPalette {
+                    query: String::new(),
+                });
+            }
+        }
+    }
+
+    /// Handle global keyboard shortcuts (`Ctrl+Shift+*`, `Ctrl+B`, `Ctrl+J`, `F11`).
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let mut triggered = None;
+        ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let shift = i.modifiers.shift;
+            if ctrl && shift && i.key_pressed(egui::Key::P) {
+                triggered = Some(GuiCommand::OpenCommandPalette);
+            } else if ctrl && shift && i.key_pressed(egui::Key::O) {
+                triggered = Some(GuiCommand::ToggleConnect);
+            } else if ctrl && shift && i.key_pressed(egui::Key::N) {
+                triggered = Some(GuiCommand::NewSession);
+            } else if ctrl && shift && i.key_pressed(egui::Key::E) {
+                triggered = Some(GuiCommand::EditCurrentSession);
+            } else if ctrl && shift && i.key_pressed(egui::Key::K) {
+                triggered = Some(GuiCommand::ClearTerminal);
+            } else if ctrl && !shift && i.key_pressed(egui::Key::B) && !self.terminal_focused {
+                triggered = Some(GuiCommand::ToggleSidebar);
+            } else if ctrl && !shift && i.key_pressed(egui::Key::J) && !self.terminal_focused {
+                triggered = Some(GuiCommand::ToggleDock);
+            } else if ctrl && !shift && i.key_pressed(egui::Key::Comma) {
+                triggered = Some(GuiCommand::OpenSettings);
+            } else if i.key_pressed(egui::Key::F11) {
+                triggered = Some(GuiCommand::ToggleFocusMode);
+            }
+        });
+        if let Some(cmd) = triggered {
+            self.execute_command(cmd);
+        }
+    }
+
+    /// Render the full GUI shell.
+    pub fn render_ui(&mut self, ctx: &egui::Context) {
+        self.toasts.prune_expired();
+        self.handle_shortcuts(ctx);
+
+        // Responsive auto-collapse when window is narrow
+        let screen_w = ctx.screen_rect().width();
+        if screen_w > 0.0 && screen_w < 1100.0 && self.config.ui.sidebar_open {
+            // Keep rail visible; user can still toggle sidebar explicitly
+        }
+
+        // Dynamic window title
+        let title = if self.session.is_connected() {
+            let p = self.current_profile();
+            format!(
+                "SerialBroker — {} — {} @{}",
+                p.name,
+                p.effective_port_path(),
+                p.baud_rate
+            )
+        } else {
+            "SerialBroker".to_string()
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+
+        if !self.focus_mode {
+            ui::render_menu_and_tab_bar(ctx, self);
+            ui::render_sidebar_and_rail(ctx, self);
+        }
+
+        ui::render_status_bar(ctx, self);
+
+        if !self.focus_mode {
+            ui::render_bottom_dock(ctx, self);
+        }
+
+        ui::render_central_workspace(ctx, self);
+        ui::render_toasts(ctx, self);
+        ui::render_dialogs(ctx, self);
+
+        if let Some(cmd) = self.pending_command.take() {
+            self.execute_command(cmd);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Compatibility helpers for existing tests
+    // -----------------------------------------------------------------------
+
+    #[cfg(test)]
+    pub fn add_live_virtual_port(
+        &mut self,
+        spec: VirtualPortSpec,
+        token: Option<String>,
+    ) -> Result<String, BrokerError> {
+        let rt = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| BrokerError::Transport("Tokio runtime not initialized".to_string()))?;
+        let ep = self
+            .session
+            .activate_virtual_port(rt, spec.clone(), token.clone())?;
+        let saved = SavedVirtualPort {
+            id: spec.id,
+            kind: spec.kind,
+            read_only: spec.read_only,
+            auto_activate: false,
+            was_active: true,
+            remember_token: false,
+            token,
+        };
+        let _ = self.upsert_saved_vport(saved, None);
+        Ok(ep)
+    }
+}
+
+impl Drop for SerialBrokerApp {
+    fn drop(&mut self) {
+        self.maybe_save_config(true);
+        self.disconnect();
+    }
+}
+
+impl eframe::App for SerialBrokerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(frame_interval(self.config.ui.target_fps));
+        self.poll_hotplug_ports();
+
+        if let Some(ref handle) = self.session.handle {
+            self.session.stats = handle.stats_snapshot();
+            self.session
+                .throughput
+                .update(self.session.stats.rx_bytes, self.session.stats.tx_bytes);
+        }
+
+        let drained = self.session.drain_events(MAX_EVENTS_PER_FRAME);
+        for event in drained {
+            match event {
+                BrokerEvent::StateChanged(state) => {
+                    self.session.connection_state = state;
+                }
+                BrokerEvent::RxData { seq, payload, .. } => {
+                    self.session.terminal.push_bytes(&payload);
+                    self.session.push_log(GuiLogEntry {
+                        seq,
+                        text: format!("[{seq}] RX"),
+                        payload: Some(payload),
+                    });
+                }
+                BrokerEvent::TxAck {
+                    client_id,
+                    bytes_written,
+                } => {
+                    self.session.push_log(GuiLogEntry {
+                        seq: 0,
+                        text: format!("[{client_id}] TX ACK: {bytes_written} bytes"),
+                        payload: None,
+                    });
+                }
+                BrokerEvent::VirtualPortAdded { id } => {
+                    self.session.push_log(GuiLogEntry {
+                        seq: 0,
+                        text: format!("Virtual port active: {id}"),
+                        payload: None,
+                    });
+                }
+                BrokerEvent::VirtualPortRemoved { id } => {
+                    self.session.push_log(GuiLogEntry {
+                        seq: 0,
+                        text: format!("Virtual port removed: {id}"),
+                        payload: None,
+                    });
+                }
+                BrokerEvent::BackpressureDropped {
+                    client_id,
+                    dropped_count,
+                    policy,
+                } => {
+                    let msg = format!(
+                        "Backpressure dropped {dropped_count} event(s) (client={client_id:?}, policy={policy:?})"
+                    );
+                    self.toasts.warn(msg.clone());
+                    self.session.push_log(GuiLogEntry {
+                        seq: 0,
+                        text: msg,
+                        payload: None,
+                    });
+                }
+                BrokerEvent::StatusSnapshot { state, stats } => {
+                    self.session.connection_state = state;
+                    self.session.stats = stats;
+                }
+                BrokerEvent::Error { message, .. } => {
+                    self.toasts.error(format!("Engine error: {message}"));
+                    self.session.push_log(GuiLogEntry {
+                        seq: 0,
+                        text: format!("Error: {message}"),
+                        payload: None,
+                    });
+                }
+            }
+        }
+
+        self.render_ui(ctx);
+        self.maybe_save_config(false);
+    }
+}
+
+/// Helper to format a `VirtualPortKind` into a short badge and endpoint preview.
+pub fn vport_kind_summary(kind: &VirtualPortKind) -> (&'static str, String, String) {
+    match kind {
+        VirtualPortKind::TcpLoopback { port } => (
+            "TCP",
+            format!("127.0.0.1:{port}"),
+            format!("nc 127.0.0.1 {port}"),
+        ),
+        VirtualPortKind::UnixSocket { path } => {
+            ("SOCK", path.clone(), format!("socat - UNIX-CONNECT:{path}"))
+        }
+        VirtualPortKind::UnixPty { symlink_path } => {
+            let p = symlink_path.as_deref().unwrap_or("/tmp/ttyV-pty");
+            ("PTY", p.to_string(), format!("picocom -b 115200 {p}"))
+        }
+        VirtualPortKind::NamedPipe { name } => ("PIPE", name.clone(), name.clone()),
+    }
+}
+
+/// Standard baud rate presets.
+pub const BAUD_PRESETS: &[u32] = &[
+    9_600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600, 1_500_000, 3_000_000,
+];
+
+/// Data bits options.
+pub const DATA_BITS_OPTIONS: &[(DataBits, &str)] = &[
+    (DataBits::Five, "5"),
+    (DataBits::Six, "6"),
+    (DataBits::Seven, "7"),
+    (DataBits::Eight, "8"),
+];
+
+/// Parity options.
+pub const PARITY_OPTIONS: &[(Parity, &str)] = &[
+    (Parity::None, "None"),
+    (Parity::Odd, "Odd"),
+    (Parity::Even, "Even"),
+];
+
+/// Stop bits options.
+pub const STOP_BITS_OPTIONS: &[(StopBits, &str)] = &[(StopBits::One, "1"), (StopBits::Two, "2")];
+
+/// Flow control options.
+pub const FLOW_CONTROL_OPTIONS: &[(FlowControl, &str)] = &[
+    (FlowControl::None, "None"),
+    (FlowControl::Software, "XON/XOFF"),
+    (FlowControl::Hardware, "RTS/CTS"),
+];
