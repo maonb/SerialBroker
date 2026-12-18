@@ -1,6 +1,5 @@
 # SerialBroker
 
-[![CI](https://github.com/maonb0/SerialBroker/actions/workflows/ci.yml/badge.svg)](https://github.com/maonb0/SerialBroker/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/maonb0/SerialBroker)](https://github.com/maonb0/SerialBroker/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#licensing)
 [![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
@@ -37,7 +36,7 @@ The result is true human–AI pair development for embedded products: the AI can
 - **Three frontends, one core** — CLI (`broker-cli`), TUI (`broker-tui`), and Desktop GUI (`broker-gui`) communicate with the engine exclusively through a frozen `BrokerCommand` / `BrokerEvent` protocol.
 - **Fan-out architecture** — a single serial session is broadcast to unlimited concurrent readers via zero-copy `bytes::Bytes` with bounded channels and explicit backpressure.
 - **Clean teardown after `SIGKILL`** — `SessionGuard` (RAII) snapshots `termios` state and PID lockfiles; stale resources are auto-cleaned on the next launch. Chaos-tested with `kill -9`.
-- **Zero hardware required for development** — `MockSerialDriver` simulates baud rates, noise, and disconnects so every feature is testable in CI without physical devices.
+- **Zero hardware required for development** — `MockSerialDriver` simulates baud rates, noise, and disconnects so every feature is testable without physical devices.
 - **Local-first security** — binds strictly to `127.0.0.1`, Unix sockets at `0700`, optional constant-time token auth. No cloud, no remote ports.
 - **Framing modes** — `raw`, `line`, `COBS`, and `length-prefix` out of the box.
 - **OS-aware port scanner** — resolves `/dev/serial/by-id/*` (Linux), `/dev/cu.*` (macOS), `COMx` (Windows) with USB adapter classification (FTDI, CP210x, CH340, PL2303, PL2032).
@@ -89,7 +88,7 @@ The result is true human–AI pair development for embedded products: the AI can
 └─────────────────────────────────────────────────┘
 ```
 
-**Hard rules enforced by CI:**
+**Hard architecture rules (verified by maintainers during merge request review):**
 - `broker-core` contains **zero** UI dependencies (`ratatui`, `egui`, `clap`).
 - All `#[cfg(unix)]` / `#[cfg(windows)]` code is isolated in `platform/` and `transport/`.
 - Every channel is bounded; no `mpsc::unbounded_channel` in hot paths.

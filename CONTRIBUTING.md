@@ -115,6 +115,8 @@ Every new feature or bug fix **must** include at least one test that runs on `Mo
 
 ## Pre-PR Verification Gate
 
+> **No CI/CD:** this project does not run automated CI/CD. Open a pull request (merge request) and the maintainer will review and verify it manually, so please make sure the checks below pass on your machine.
+
 Before opening a pull request, you **must** pass the full verification gate locally:
 
 ### 1. Gate Check Script
