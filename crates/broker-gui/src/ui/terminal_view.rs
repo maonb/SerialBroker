@@ -6,6 +6,7 @@ use crate::terminal::{
     encode_terminal_event, normalize_paste_bytes, LineEnding, TermPos, TerminalBuffer,
     TerminalInputAction, TERMINAL_BG,
 };
+use broker_core::platform::active_lock_holder_pid;
 use eframe::egui;
 
 /// Render the central workspace (Welcome view or live VT100 terminal).
@@ -82,6 +83,14 @@ fn render_welcome_view(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
                         ui.colored_label(c, "■");
                         if ui.button(&sess.name).clicked() {
                             connect_session_idx = Some(idx);
+                        }
+                        if let Some(pid) = active_lock_holder_pid(sess.effective_port_path()) {
+                            if pid != std::process::id() {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(210, 153, 34),
+                                    format!("[PID {pid}]"),
+                                );
+                            }
                         }
                         if ui.small_button("Edit").clicked() {
                             edit_session_idx = Some(idx);

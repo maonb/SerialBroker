@@ -144,6 +144,19 @@ fn render_sessions_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
                             ui.colored_label(egui::Color32::from_rgb(235, 195, 65), "★");
                         }
                         ui.strong(&sess.name);
+                        if let Some(pid) = active_lock_holder_pid(sess.effective_port_path()) {
+                            if pid == std::process::id() {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(63, 185, 80),
+                                    "[THIS APP]",
+                                );
+                            } else {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(210, 153, 34),
+                                    format!("[OPEN: PID {pid}]"),
+                                );
+                            }
+                        }
                     });
                     ui.small(format!(
                         "{} · {} {} · {} vport(s)",
@@ -308,11 +321,22 @@ fn render_vports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("+ Add").clicked() {
                 let tcp_port = app.suggest_free_tcp_port();
-                let mut next_num = app.current_profile().virtual_ports.len() + 1;
-                while Path::new(&format!("/tmp/ttyV-vport-{next_num}")).exists() {
-                    next_num += 1;
+                let slug = session_vport_slug(app.current_profile());
+                let existing_ids: Vec<&str> = app
+                    .current_profile()
+                    .virtual_ports
+                    .iter()
+                    .map(|v| v.id.as_str())
+                    .collect();
+                let mut candidate = slug.clone();
+                let mut suffix = 2usize;
+                while existing_ids.contains(&candidate.as_str())
+                    || Path::new(&format!("/tmp/ttyV-{candidate}")).exists()
+                {
+                    candidate = format!("{slug}-{suffix}");
+                    suffix += 1;
                 }
-                let default_id = format!("vport-{next_num}");
+                let default_id = candidate;
                 let pty_symlink = format!("/tmp/ttyV-{default_id}");
                 let (transport, default_kind) = if cfg!(unix) {
                     (
@@ -503,5 +527,30 @@ fn render_vports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
     if let Some((text, msg)) = copy_text {
         ui.ctx().copy_text(text);
         app.toasts.info(msg);
+    }
+}
+
+/// Build a clean, lowercase alphanumeric slug from the session name or port basename
+/// so virtual ports automatically get distinct, recognizable names (e.g. `k3`, `acm0`).
+fn session_vport_slug(profile: &crate::config::SessionProfile) -> String {
+    let source = if profile.name.trim().is_empty() || profile.name == "Quick Connect" {
+        Path::new(&profile.port_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("vport")
+    } else {
+        profile.name.as_str()
+    };
+    let slug: String = source
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    if slug.is_empty() {
+        "vport".to_string()
+    } else {
+        slug.chars().take(18).collect()
     }
 }

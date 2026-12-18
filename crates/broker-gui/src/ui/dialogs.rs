@@ -348,7 +348,22 @@ fn render_vport_editor(
                 match transport {
                     VportTransportKind::Pty => {
                         ui.label("PTY Symlink:");
-                        ui.text_edit_singleline(pty_symlink);
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(pty_symlink);
+                            let in_use = !pty_symlink.trim().is_empty()
+                                && std::path::Path::new(pty_symlink.trim()).exists()
+                                && !app.session.is_vport_active(&draft.id);
+                            if in_use && ui.small_button("Pick Free").clicked() {
+                                let base = draft.id.trim();
+                                let mut n = 2usize;
+                                while std::path::Path::new(&format!("/tmp/ttyV-{base}-{n}"))
+                                    .exists()
+                                {
+                                    n += 1;
+                                }
+                                *pty_symlink = format!("/tmp/ttyV-{base}-{n}");
+                            }
+                        });
                     }
                     VportTransportKind::UnixSocket => {
                         ui.label("Socket Path:");
@@ -356,10 +371,48 @@ fn render_vport_editor(
                     }
                     VportTransportKind::Tcp => {
                         ui.label("TCP Port:");
-                        ui.add(egui::DragValue::new(tcp_port).range(1024..=65535));
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(tcp_port).range(1024..=65535));
+                            if ui.small_button("Pick Free").clicked() {
+                                *tcp_port = app.suggest_free_tcp_port();
+                            }
+                        });
                     }
                 }
                 ui.end_row();
+
+                // Live conflict warning for TCP / PTY
+                let conflict_msg: Option<String> = match transport {
+                    VportTransportKind::Tcp => {
+                        let own_active = app.session.is_vport_active(&draft.id);
+                        if !own_active
+                            && std::net::TcpListener::bind(("127.0.0.1", *tcp_port)).is_err()
+                        {
+                            Some(format!(
+                                "TCP port {tcp_port} is already in use — click 'Pick Free'"
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    VportTransportKind::Pty => {
+                        let p = pty_symlink.trim();
+                        if !p.is_empty()
+                            && std::path::Path::new(p).exists()
+                            && !app.session.is_vport_active(&draft.id)
+                        {
+                            Some(format!("PTY '{p}' is already in use — click 'Pick Free'"))
+                        } else {
+                            None
+                        }
+                    }
+                    VportTransportKind::UnixSocket => None,
+                };
+                if let Some(msg) = conflict_msg {
+                    ui.label("");
+                    ui.colored_label(egui::Color32::from_rgb(248, 81, 73), msg);
+                    ui.end_row();
+                }
 
                 ui.label("Permissions:");
                 ui.checkbox(&mut draft.read_only, "Read Only");
