@@ -52,10 +52,39 @@ pub struct SessionGuard {
     recovered_stale: bool,
 }
 
+/// Compute a deterministic, per-port lockfile path inside `cache_dir`.
+///
+/// Canonicalizes `port_name` when it exists on disk so that a symlink (e.g.
+/// `/dev/serial/by-id/...`) and its target (`/dev/ttyUSB0`) map to the same lockfile,
+/// while distinct physical UART ports (`/dev/ttyUSB0` vs `/dev/ttyACM0`) never block each other.
+pub fn lock_path_for_port_in(cache_dir: &Path, port_name: &str) -> PathBuf {
+    let trimmed = port_name.trim();
+    let canonical = fs::canonicalize(trimmed)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| trimmed.to_string());
+    let safe_key: String = canonical
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    cache_dir.join(format!("session-{safe_key}.lock"))
+}
+
 impl SessionGuard {
-    /// Acquire a session lock using the default cache directory.
+    /// Acquire a per-port session lock using the default cache directory.
     pub fn acquire(port_name: &str) -> Result<Self, BrokerError> {
-        Self::acquire_at(default_cache_dir().join("session.lock"), port_name)
+        if port_name.trim().is_empty() {
+            return Err(BrokerError::InvalidConfig(
+                "port_name cannot be empty".to_string(),
+            ));
+        }
+        let lock_path = lock_path_for_port_in(&default_cache_dir(), port_name);
+        Self::acquire_at(lock_path, port_name)
     }
 
     /// Acquire a session lock at a specific path.
@@ -363,5 +392,24 @@ mod tests {
 
         // Cleanup
         let _ = fs::remove_file(&resource_path);
+    }
+
+    #[test]
+    fn distinct_ports_acquire_independent_locks_simultaneously() {
+        let dir = temp_test_path("per-port-locks");
+        let lock_usb0 = lock_path_for_port_in(&dir, "/dev/ttyUSB0");
+        let lock_acm0 = lock_path_for_port_in(&dir, "/dev/ttyACM0");
+        assert_ne!(lock_usb0, lock_acm0);
+
+        let _g1 = SessionGuard::acquire_at(lock_usb0.clone(), "/dev/ttyUSB0")
+            .expect("first port lock should succeed");
+        let _g2 = SessionGuard::acquire_at(lock_acm0.clone(), "/dev/ttyACM0")
+            .expect("second distinct port lock should succeed simultaneously");
+
+        // Same port must still be blocked
+        let dup = SessionGuard::acquire_at(lock_usb0, "/dev/ttyUSB0");
+        assert!(dup.is_err(), "duplicate lock on same port must fail");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
