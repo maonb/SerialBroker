@@ -4,6 +4,18 @@ All notable changes to SerialBroker are documented in this file following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-18
+
+### Added
+- **GUI v2 UX Overhaul (U1 + U2 core)**:
+  - Persistent user configuration (`$XDG_CONFIG_HOME/serialbroker/gui.json`, atomic save, mode `0600`, `.bak` recovery on corruption; `mock_mode` is never persisted).
+  - PuTTY-style saved sessions with full serial parameters (baud, data bits, parity, stop bits, flow control, framing, line ending, USB `by-id` binding, color tag, auto-connect) and visible `Connect` / `Edit` / `Del` controls.
+  - Persistent virtual ports that survive disconnect (`Suspended` state) and reactivate with 1 click (or auto-activate on connect), with `Copy` endpoint and `CLI` command helpers.
+  - Unix PTY virtual port backend (`broker-core::transport::pty`) supporting `/tmp/ttyV-<id>` symlinks for `picocom` / `minicom` / `cutecom`.
+  - In-app `sudo` privilege escalation dialog (`broker-core::platform::privilege`) with strict allowlisted commands (`setfacl` temporary ACL, `usermod -aG dialout`), `pkexec` option, and in-memory password zeroing (never saved or logged).
+  - Revamped VS Code–style Activity Rail + single collapsible sidebar, Welcome view, Command Palette (`Ctrl+Shift+P`), Focus Mode (`F11`), clickable status bar chips with EMA throughput rates, always-accessible bottom Send bar + Packet Log + Events Log, and non-blocking toast notifications.
+  - Background 2-second USB hotplug port refresh with `[LOCK]` permission badge.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added
