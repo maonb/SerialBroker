@@ -5,7 +5,10 @@ use crate::app::{
     DATA_BITS_OPTIONS, FLOW_CONTROL_OPTIONS, MAX_FPS, MIN_FPS, PARITY_OPTIONS, STOP_BITS_OPTIONS,
 };
 use crate::commands::{filter_commands, GuiCommand};
-use crate::config::{FramingChoice, LineEndingChoice};
+use crate::config::{
+    clamp_terminal_font_size, FramingChoice, LineEndingChoice, DEFAULT_TERMINAL_FONT_SIZE,
+    MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE,
+};
 use broker_core::platform::privilege::{
     current_username, manual_command_preview, run_privileged, Escalator, PrivilegeOutcome,
     PrivilegedAction, SecretPassword,
@@ -674,6 +677,28 @@ fn render_settings_dialog(ctx: &egui::Context, app: &mut SerialBrokerApp) -> boo
             {
                 app.mark_config_dirty();
             }
+            ui.horizontal(|ui| {
+                ui.label("Terminal Font Size:");
+                let mut font_size = app.config.ui.terminal_font_size;
+                if ui
+                    .add(
+                        egui::Slider::new(
+                            &mut font_size,
+                            MIN_TERMINAL_FONT_SIZE..=MAX_TERMINAL_FONT_SIZE,
+                        )
+                        .step_by(0.5)
+                        .suffix(" pt"),
+                    )
+                    .changed()
+                {
+                    app.config.ui.terminal_font_size = clamp_terminal_font_size(font_size);
+                    app.mark_config_dirty();
+                }
+                if ui.small_button("Reset").clicked() {
+                    app.config.ui.terminal_font_size = DEFAULT_TERMINAL_FONT_SIZE;
+                    app.mark_config_dirty();
+                }
+            });
             ui.horizontal(|ui| {
                 ui.label("UI Target FPS:");
                 let mut fps = app.config.ui.target_fps as i32;

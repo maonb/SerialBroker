@@ -113,6 +113,8 @@ pub struct TerminalBuffer {
     bold: bool,
     ansi_state: AnsiState,
     selection: Option<TerminalSelection>,
+    /// Trailing incomplete UTF-8 bytes waiting for the next serial read chunk.
+    utf8_pending: Vec<u8>,
 }
 
 impl Default for TerminalBuffer {
@@ -132,6 +134,7 @@ impl TerminalBuffer {
             bold: false,
             ansi_state: AnsiState::Normal,
             selection: None,
+            utf8_pending: Vec::with_capacity(4),
         }
     }
 
@@ -144,13 +147,54 @@ impl TerminalBuffer {
         self.bold = false;
         self.ansi_state = AnsiState::Normal;
         self.selection = None;
+        self.utf8_pending.clear();
     }
 
-    /// Feed incoming serial bytes into the terminal stream emulator.
+    /// Feed incoming serial bytes into the terminal stream emulator,
+    /// preserving multi-byte UTF-8 sequences split across UART read boundaries.
     pub fn push_bytes(&mut self, bytes: &[u8]) {
-        let decoded = String::from_utf8_lossy(bytes);
-        for ch in decoded.chars() {
-            self.process_char(ch);
+        if bytes.is_empty() {
+            return;
+        }
+        let mut combined;
+        let mut slice = if self.utf8_pending.is_empty() {
+            bytes
+        } else {
+            combined = std::mem::take(&mut self.utf8_pending);
+            combined.extend_from_slice(bytes);
+            combined.as_slice()
+        };
+
+        while !slice.is_empty() {
+            match std::str::from_utf8(slice) {
+                Ok(valid) => {
+                    for ch in valid.chars() {
+                        self.process_char(ch);
+                    }
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&slice[..valid_up_to]) {
+                            for ch in valid.chars() {
+                                self.process_char(ch);
+                            }
+                        }
+                    }
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            self.process_char('\u{FFFD}');
+                            slice = &slice[valid_up_to + invalid_len..];
+                        }
+                        None => {
+                            // Incomplete trailing multi-byte sequence: buffer for next chunk.
+                            self.utf8_pending.extend_from_slice(&slice[valid_up_to..]);
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -324,11 +368,10 @@ impl TerminalBuffer {
     pub fn build_row_layout_job(
         &self,
         row: usize,
-        font_size: f32,
+        font_id: &egui::FontId,
         show_cursor: bool,
     ) -> egui::text::LayoutJob {
         let mut job = egui::text::LayoutJob::default();
-        let font_id = egui::FontId::monospace(font_size);
         let is_active_row = row == self.lines.len();
 
         let row_cells: Vec<(char, egui::Color32)> = if let Some(spans) = self.lines.get(row) {
@@ -367,7 +410,7 @@ impl TerminalBuffer {
                 " ",
                 0.0,
                 egui::TextFormat {
-                    font_id,
+                    font_id: font_id.clone(),
                     color: TERMINAL_FG,
                     background: bg,
                     ..Default::default()
@@ -418,7 +461,7 @@ impl TerminalBuffer {
                 &run_text,
                 0.0,
                 egui::TextFormat {
-                    font_id,
+                    font_id: font_id.clone(),
                     color: run_fg,
                     background: run_bg,
                     ..Default::default()
@@ -675,16 +718,21 @@ fn cells_to_spans(cells: &[(char, egui::Color32)]) -> Vec<TerminalSpan> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalInputAction {
     SendBytes(Vec<u8>),
+    PasteText(String),
     CopyToClipboard,
     RequestPaste,
     SelectAll,
     None,
 }
 
+/// Maximum bytes per paced paste chunk to avoid overflowing UART hardware RX FIFOs.
+pub const MAX_PASTE_CHUNK_BYTES: usize = 256;
+
 /// Normalize clipboard paste text to the configured serial line ending.
+#[cfg(test)]
 pub fn normalize_paste_bytes(text: &str, line_ending: LineEnding) -> Vec<u8> {
     let enter = line_ending.terminal_enter_bytes();
-    let normalized_lf = text.replace("\r\n", "\n");
+    let normalized_lf = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut bytes = Vec::with_capacity(normalized_lf.len());
     for (idx, part) in normalized_lf.split('\n').enumerate() {
         if idx > 0 {
@@ -693,6 +741,44 @@ pub fn normalize_paste_bytes(text: &str, line_ending: LineEnding) -> Vec<u8> {
         bytes.extend_from_slice(part.as_bytes());
     }
     bytes
+}
+
+/// Split clipboard paste text into line-by-line (and FIFO-safe) byte chunks
+/// normalized to the configured serial line ending.
+///
+/// Each line keeps its own trailing line-ending bytes; if the original text does
+/// not end with a newline, the final line is sent without a trailing Enter.
+pub fn split_paste_chunks(text: &str, line_ending: LineEnding) -> Vec<Vec<u8>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let enter = line_ending.terminal_enter_bytes();
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let parts: Vec<&str> = normalized.split('\n').collect();
+    let last_idx = parts.len().saturating_sub(1);
+    let mut chunks = Vec::new();
+
+    for (idx, part) in parts.iter().enumerate() {
+        let has_newline = idx < last_idx;
+        if part.is_empty() && !has_newline {
+            // Trailing empty slice after a final '\n' is already covered by the previous line's newline.
+            continue;
+        }
+        let mut line_bytes = Vec::with_capacity(part.len() + enter.len());
+        line_bytes.extend_from_slice(part.as_bytes());
+        if has_newline {
+            line_bytes.extend_from_slice(enter);
+        }
+        if line_bytes.len() <= MAX_PASTE_CHUNK_BYTES {
+            chunks.push(line_bytes);
+        } else {
+            for slice in line_bytes.chunks(MAX_PASTE_CHUNK_BYTES) {
+                chunks.push(slice.to_vec());
+            }
+        }
+    }
+
+    chunks
 }
 
 /// Encode an `egui::Event` into serial wire bytes (minicom / PuTTY direct-typing behavior).
@@ -713,11 +799,10 @@ pub fn encode_terminal_event(
         }
         egui::Event::Cut => TerminalInputAction::SendBytes(vec![0x18]),
         egui::Event::Paste(text) => {
-            let bytes = normalize_paste_bytes(text, line_ending);
-            if bytes.is_empty() {
+            if text.is_empty() {
                 TerminalInputAction::None
             } else {
-                TerminalInputAction::SendBytes(bytes)
+                TerminalInputAction::PasteText(text.clone())
             }
         }
         egui::Event::Text(text) => {
@@ -735,6 +820,9 @@ pub fn encode_terminal_event(
         } => {
             if modifiers.ctrl && modifiers.shift && !modifiers.alt && *key == egui::Key::A {
                 return TerminalInputAction::SelectAll;
+            }
+            if modifiers.ctrl && modifiers.shift && !modifiers.alt && *key == egui::Key::V {
+                return TerminalInputAction::RequestPaste;
             }
             if *key == egui::Key::Insert {
                 if modifiers.shift && !modifiers.ctrl {
@@ -906,7 +994,8 @@ mod tests {
         );
 
         // Row layout job renders without panic
-        let job = term.build_row_layout_job(0, 13.5, false);
+        let font_id = egui::FontId::monospace(13.5);
+        let job = term.build_row_layout_job(0, &font_id, false);
         assert!(!job.text.is_empty());
 
         // Selection shifts cleanly when scrollback evicts oldest line
@@ -943,14 +1032,18 @@ mod tests {
             TerminalInputAction::SendBytes(vec![0x18])
         );
 
-        // Paste normalizes newlines to selected line ending
+        // Paste returns PasteText so multi-line pastes flow through the paced paste queue
         assert_eq!(
             encode_terminal_event(
                 &egui::Event::Paste("uname -a\r\nid".to_string()),
                 egui::Modifiers::NONE,
                 LineEnding::Cr,
             ),
-            TerminalInputAction::SendBytes(b"uname -a\rid".to_vec())
+            TerminalInputAction::PasteText("uname -a\r\nid".to_string())
+        );
+        assert_eq!(
+            normalize_paste_bytes("uname -a\r\nid", LineEnding::Cr),
+            b"uname -a\rid".to_vec()
         );
 
         // Key::Enter, Backspace, Tab, Escape, ArrowUp, Ctrl+D, Text
@@ -1086,5 +1179,44 @@ mod tests {
             ),
             TerminalInputAction::SelectAll
         );
+    }
+
+    #[test]
+    fn terminal_buffer_decodes_split_utf8_cjk_and_vietnamese_chunks() {
+        let mut term = TerminalBuffer::new();
+        let sample = "摘要：\r\n  升级：0，新安装：0，不升级：54\r\nTiếng Việt: ệ ồ ữ\r\n";
+        // Feed 1 byte at a time to stress-test multi-byte UTF-8 boundary reassembly.
+        for b in sample.as_bytes() {
+            term.push_bytes(&[*b]);
+        }
+        assert_eq!(
+            term.plain_text(),
+            "摘要：\n  升级：0，新安装：0，不升级：54\nTiếng Việt: ệ ồ ữ\n"
+        );
+    }
+
+    #[test]
+    fn split_paste_chunks_handles_multiline_and_long_lines() {
+        // Multi-line without trailing newline: last line does not auto-send Enter
+        let chunks = split_paste_chunks("echo 1\r\necho 2\recho 3", LineEnding::Cr);
+        assert_eq!(
+            chunks,
+            vec![
+                b"echo 1\r".to_vec(),
+                b"echo 2\r".to_vec(),
+                b"echo 3".to_vec()
+            ]
+        );
+
+        // Multi-line with trailing newline: every line ends with configured line ending
+        let chunks = split_paste_chunks("ls\npwd\n", LineEnding::CrLf);
+        assert_eq!(chunks, vec![b"ls\r\n".to_vec(), b"pwd\r\n".to_vec()]);
+
+        // Single line longer than MAX_PASTE_CHUNK_BYTES is split into FIFO-safe chunks
+        let long = "a".repeat(MAX_PASTE_CHUNK_BYTES + 40);
+        let chunks = split_paste_chunks(&long, LineEnding::Cr);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), MAX_PASTE_CHUNK_BYTES);
+        assert_eq!(chunks[1].len(), 40);
     }
 }

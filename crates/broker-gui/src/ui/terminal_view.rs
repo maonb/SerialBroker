@@ -2,9 +2,9 @@
 
 use crate::app::{ActiveDialog, SerialBrokerApp};
 use crate::commands::GuiCommand;
+use crate::config::clamp_terminal_font_size;
 use crate::terminal::{
-    encode_terminal_event, normalize_paste_bytes, LineEnding, TermPos, TerminalBuffer,
-    TerminalInputAction, TERMINAL_BG,
+    encode_terminal_event, LineEnding, TermPos, TerminalBuffer, TerminalInputAction, TERMINAL_BG,
 };
 use broker_core::platform::active_lock_holder_pid;
 use eframe::egui;
@@ -213,15 +213,16 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         egui::Color32::from_rgb(48, 54, 61)
     };
 
-    let font_size = 13.5_f32;
+    let font_size = clamp_terminal_font_size(app.config.ui.terminal_font_size);
     let font_id = egui::FontId::monospace(font_size);
     let (char_width, row_height) = ui.fonts(|f| {
-        (
-            f.glyph_width(&font_id, 'M').max(1.0),
-            f.row_height(&font_id).max(12.0),
-        )
+        let sample = ['M', '0', 'a', '_'];
+        let avg_w: f32 =
+            sample.iter().map(|&c| f.glyph_width(&font_id, c)).sum::<f32>() / sample.len() as f32;
+        (avg_w.max(1.0), f.row_height(&font_id).max(font_size))
     });
     let total_rows = app.session.terminal.line_count().max(1);
+    let line_ending: LineEnding = app.current_profile().line_ending.into();
 
     // Compact terminal header bar (never overlaps UART text)
     ui.horizontal(|ui| {
@@ -233,12 +234,21 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         } else {
             ui.label("Click terminal to type");
         }
+        if !app.paste_queue.is_empty() {
+            ui.colored_label(
+                egui::Color32::from_rgb(235, 195, 65),
+                format!("Pasting ({} left)...", app.paste_queue.len()),
+            );
+            if ui.small_button("Cancel Paste").clicked() {
+                app.cancel_paste();
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("Clear").clicked() {
                 app.session.terminal.clear();
             }
             if ui.small_button("Paste").clicked() {
-                request_terminal_paste(app, ctx, terminal_id);
+                request_terminal_paste(app, ctx, terminal_id, line_ending);
             }
             if ui.small_button("Copy").clicked() {
                 copy_terminal_to_clipboard(app, ctx, false);
@@ -262,10 +272,17 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         .corner_radius(4.0)
         .inner_margin(8.0)
         .show(ui, |ui| {
+            // Set item_spacing.y = 0.0 BEFORE `show_rows` so ScrollArea computes the
+            // virtual scroll height with `row_height + 0.0` instead of `row_height + 3.0`
+            // (which otherwise leaves ~3px * visible_rows of empty black gap at the bottom).
+            ui.spacing_mut().item_spacing.y = 0.0;
             egui::ScrollArea::vertical()
                 .id_salt("terminal_scroll")
                 .auto_shrink([false, false])
-                .stick_to_bottom(app.auto_scroll)
+                // Disable drag-to-scroll so vertical mouse drags select multiple lines cleanly.
+                .drag_to_scroll(false)
+                // Pause auto-scroll while actively dragging a text selection.
+                .stick_to_bottom(app.auto_scroll && app.drag_anchor.is_none())
                 .show_rows(ui, row_height, total_rows, |ui, row_range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     visible_start = row_range.start;
@@ -275,7 +292,7 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
                         let job = app
                             .session
                             .terminal
-                            .build_row_layout_job(row_idx, font_size, is_focused);
+                            .build_row_layout_job(row_idx, &font_id, is_focused);
                         ui.add(
                             egui::Label::new(job)
                                 .selectable(false)
@@ -286,7 +303,14 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         })
         .inner;
 
-    let term_rect = scroll_out.inner_rect;
+    // Exclude the vertical scrollbar gutter so clicks on the scrollbar are not swallowed.
+    let scrollbar_reserve = ui.spacing().scroll.bar_width
+        + ui.spacing().scroll.bar_inner_margin
+        + ui.spacing().scroll.bar_outer_margin;
+    let mut term_rect = scroll_out.inner_rect;
+    if term_rect.width() > scrollbar_reserve + 16.0 {
+        term_rect.max.x -= scrollbar_reserve;
+    }
 
     let pos_to_term = |p: egui::Pos2, term: &TerminalBuffer| -> TermPos {
         let rel_row = ((p.y - first_row_top) / row_height).floor() as isize;
@@ -298,52 +322,136 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         }
     };
 
+    let mods = ctx.input(|i| i.modifiers);
+
     let term_interact = ui.interact(term_rect, terminal_id, egui::Sense::click_and_drag());
     if term_interact.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::Text);
+        // Ctrl + ScrollWheel zooms terminal font size smoothly.
+        let zoom_delta = ctx.input(|i| {
+            if i.modifiers.ctrl || i.modifiers.command {
+                i.raw_scroll_delta.y
+            } else {
+                0.0
+            }
+        });
+        if zoom_delta.abs() > f32::EPSILON {
+            let step = if zoom_delta > 0.0 { 1.0 } else { -1.0 };
+            let next = clamp_terminal_font_size(app.config.ui.terminal_font_size + step);
+            if (next - app.config.ui.terminal_font_size).abs() > f32::EPSILON {
+                app.config.ui.terminal_font_size = next;
+                app.mark_config_dirty();
+            }
+        }
     }
 
-    if term_interact.triple_clicked() {
+    if term_interact.triple_clicked_by(egui::PointerButton::Primary) {
         if let Some(ptr) = term_interact.interact_pointer_pos() {
             let p = pos_to_term(ptr, &app.session.terminal);
             app.session.terminal.select_line(p.row);
             app.drag_anchor = None;
+            app.selection_anchor = Some(TermPos { row: p.row, col: 0 });
+            if let Some(sel) = app.session.terminal.selected_text() {
+                app.sync_primary_selection(&sel);
+            }
             ctx.memory_mut(|m| m.request_focus(terminal_id));
             app.terminal_focused = true;
         }
-    } else if term_interact.double_clicked() {
+    } else if term_interact.double_clicked_by(egui::PointerButton::Primary) {
         if let Some(ptr) = term_interact.interact_pointer_pos() {
             let p = pos_to_term(ptr, &app.session.terminal);
             app.session.terminal.select_word_at(p);
             app.drag_anchor = None;
+            app.selection_anchor = Some(p);
+            if let Some(sel) = app.session.terminal.selected_text() {
+                app.sync_primary_selection(&sel);
+            }
             ctx.memory_mut(|m| m.request_focus(terminal_id));
             app.terminal_focused = true;
         }
     } else if term_interact.drag_started_by(egui::PointerButton::Primary) {
-        if let Some(ptr) = term_interact.interact_pointer_pos() {
-            let p = pos_to_term(ptr, &app.session.terminal);
-            app.drag_anchor = Some(p);
-            app.session.terminal.set_selection(p, p);
+        let origin = ctx
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| term_interact.interact_pointer_pos());
+        if let Some(start_ptr) = origin {
+            let anchor = pos_to_term(start_ptr, &app.session.terminal);
+            let head = term_interact
+                .interact_pointer_pos()
+                .map(|p| pos_to_term(p, &app.session.terminal))
+                .unwrap_or(anchor);
+            app.drag_anchor = Some(anchor);
+            app.selection_anchor = Some(anchor);
+            app.session.terminal.set_selection(anchor, head);
             ctx.memory_mut(|m| m.request_focus(terminal_id));
             app.terminal_focused = true;
         }
     } else if term_interact.dragged_by(egui::PointerButton::Primary) {
-        if let (Some(anchor), Some(ptr)) = (app.drag_anchor, term_interact.interact_pointer_pos()) {
+        let ptr = term_interact
+            .interact_pointer_pos()
+            .or_else(|| ctx.input(|i| i.pointer.hover_pos()));
+        if let (Some(anchor), Some(ptr)) = (app.drag_anchor, ptr) {
             let head = pos_to_term(ptr, &app.session.terminal);
             app.session.terminal.set_selection(anchor, head);
+
+            // Auto-scroll when dragging above or below the visible terminal pane
+            // so users can easily select across many lines.
+            let scroll_step = if ptr.y < term_rect.top() {
+                -((term_rect.top() - ptr.y).min(48.0) * 0.5).max(row_height * 0.5)
+            } else if ptr.y > term_rect.bottom() {
+                ((ptr.y - term_rect.bottom()).min(48.0) * 0.5).max(row_height * 0.5)
+            } else {
+                0.0
+            };
+            if scroll_step.abs() > f32::EPSILON {
+                let max_offset =
+                    (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                let mut state = scroll_out.state;
+                state.offset.y = (state.offset.y + scroll_step).clamp(0.0, max_offset);
+                state.store(ctx, scroll_out.id);
+                ctx.request_repaint();
+            }
         }
-    } else if term_interact.clicked() {
-        app.session.terminal.clear_selection();
+    } else if term_interact.clicked_by(egui::PointerButton::Primary) {
+        if let Some(ptr) = term_interact.interact_pointer_pos() {
+            let p = pos_to_term(ptr, &app.session.terminal);
+            if mods.shift {
+                if let Some(anchor) = app.selection_anchor {
+                    app.session.terminal.set_selection(anchor, p);
+                    if let Some(sel) = app.session.terminal.selected_text() {
+                        app.sync_primary_selection(&sel);
+                    }
+                } else {
+                    app.selection_anchor = Some(p);
+                }
+            } else {
+                app.session.terminal.clear_selection();
+                app.selection_anchor = Some(p);
+            }
+        } else {
+            app.session.terminal.clear_selection();
+        }
         ctx.memory_mut(|m| m.request_focus(terminal_id));
         app.terminal_focused = true;
     }
 
     if term_interact.drag_stopped() {
         app.drag_anchor = None;
+        if let Some(sel) = app.session.terminal.selected_text() {
+            app.sync_primary_selection(&sel);
+        }
     }
 
-    if term_interact.clicked_by(egui::PointerButton::Middle) {
-        request_terminal_paste(app, ctx, terminal_id);
+    // Middle mouse button (scroll-wheel click): paste immediately on press
+    // so slight wheel jitter never cancels the click.
+    let middle_pressed_in_term = ctx.input(|i| {
+        i.pointer.button_pressed(egui::PointerButton::Middle)
+            && i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.hover_pos())
+                .is_some_and(|p| term_rect.contains(p))
+    });
+    if middle_pressed_in_term {
+        paste_middle_click(app, ctx, terminal_id, line_ending);
     }
 
     term_interact.context_menu(|ui| {
@@ -355,16 +463,32 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
             copy_terminal_to_clipboard(app, ctx, false);
             ui.close_menu();
         }
-        if ui.button("Paste (Ctrl+V / Shift+Insert)").clicked() {
-            request_terminal_paste(app, ctx, terminal_id);
+        if ui.button("Paste (Ctrl+V / Middle-Click)").clicked() {
+            request_terminal_paste(app, ctx, terminal_id, line_ending);
             ui.close_menu();
         }
         if ui.button("Select All (Ctrl+Shift+A)").clicked() {
             app.session.terminal.select_all();
+            if let Some(sel) = app.session.terminal.selected_text() {
+                app.sync_primary_selection(&sel);
+            }
             ui.close_menu();
         }
         if ui.button("Copy All").clicked() {
             copy_terminal_to_clipboard(app, ctx, true);
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("Zoom In (Ctrl+=)").clicked() {
+            app.pending_command = Some(GuiCommand::ZoomIn);
+            ui.close_menu();
+        }
+        if ui.button("Zoom Out (Ctrl+-)").clicked() {
+            app.pending_command = Some(GuiCommand::ZoomOut);
+            ui.close_menu();
+        }
+        if ui.button("Reset Font Size (Ctrl+0)").clicked() {
+            app.pending_command = Some(GuiCommand::ResetZoom);
             ui.close_menu();
         }
         ui.separator();
@@ -374,9 +498,7 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         }
     });
 
-    let line_ending: LineEnding = app.current_profile().line_ending.into();
     let events = ctx.input(|i| i.events.clone());
-    let mods = ctx.input(|i| i.modifiers);
     let mut paste_consumed = false;
 
     if app.pending_paste {
@@ -384,10 +506,7 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
             if let egui::Event::Paste(text) = ev {
                 app.pending_paste = false;
                 paste_consumed = true;
-                let bytes = normalize_paste_bytes(text, line_ending);
-                if let Err(e) = app.send_raw_bytes(&bytes) {
-                    app.toasts.warn(format!("Not connected: {e}"));
-                }
+                app.enqueue_paste(text, line_ending);
                 break;
             }
         }
@@ -411,18 +530,28 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
             }
             match encode_terminal_event(ev, mods, line_ending) {
                 TerminalInputAction::SendBytes(bytes) => {
+                    // Pressing Ctrl+C (0x03) also aborts any in-flight multi-line paste.
+                    if bytes == [0x03] && !app.paste_queue.is_empty() {
+                        app.cancel_paste();
+                    }
                     if let Err(e) = app.send_raw_bytes(&bytes) {
                         app.toasts.warn(format!("Not connected: {e}"));
                     }
+                }
+                TerminalInputAction::PasteText(text) => {
+                    app.enqueue_paste(&text, line_ending);
                 }
                 TerminalInputAction::CopyToClipboard => {
                     copy_terminal_to_clipboard(app, ctx, false);
                 }
                 TerminalInputAction::RequestPaste => {
-                    request_terminal_paste(app, ctx, terminal_id);
+                    request_terminal_paste(app, ctx, terminal_id, line_ending);
                 }
                 TerminalInputAction::SelectAll => {
                     app.session.terminal.select_all();
+                    if let Some(sel) = app.session.terminal.selected_text() {
+                        app.sync_primary_selection(&sel);
+                    }
                 }
                 TerminalInputAction::None => {}
             }
@@ -442,9 +571,33 @@ fn copy_terminal_to_clipboard(app: &mut SerialBrokerApp, ctx: &egui::Context, fo
     app.toasts.info("Copied terminal output to clipboard");
 }
 
-fn request_terminal_paste(app: &mut SerialBrokerApp, ctx: &egui::Context, terminal_id: egui::Id) {
-    app.pending_paste = true;
+fn request_terminal_paste(
+    app: &mut SerialBrokerApp,
+    ctx: &egui::Context,
+    terminal_id: egui::Id,
+    line_ending: LineEnding,
+) {
     ctx.memory_mut(|m| m.request_focus(terminal_id));
     app.terminal_focused = true;
-    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    if let Some(text) = app.read_clipboard_paste() {
+        app.enqueue_paste(&text, line_ending);
+    } else {
+        app.pending_paste = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+}
+
+fn paste_middle_click(
+    app: &mut SerialBrokerApp,
+    ctx: &egui::Context,
+    terminal_id: egui::Id,
+    line_ending: LineEnding,
+) {
+    ctx.memory_mut(|m| m.request_focus(terminal_id));
+    app.terminal_focused = true;
+    if let Some(text) = app.read_middle_click_paste() {
+        app.enqueue_paste(&text, line_ending);
+    } else {
+        request_terminal_paste(app, ctx, terminal_id, line_ending);
+    }
 }

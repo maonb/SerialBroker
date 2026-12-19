@@ -3,6 +3,7 @@
 mod app;
 mod commands;
 mod config;
+mod fonts;
 mod session;
 mod stats;
 mod terminal;
@@ -51,7 +52,8 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "SerialBroker",
         native_options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            fonts::configure_fonts(&cc.egui_ctx);
             let app = SerialBrokerApp::new_live(cli.fps, cli.mock, cli.session)?;
             Ok(Box::new(app))
         }),

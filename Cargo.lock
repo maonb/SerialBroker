@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "broker-cli"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "broker-core",
  "bytes",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "broker-core"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -578,8 +578,9 @@ dependencies = [
 
 [[package]]
 name = "broker-gui"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
+ "arboard",
  "broker-core",
  "bytes",
  "clap",
@@ -594,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "broker-tui"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "broker-core",
  "clap",

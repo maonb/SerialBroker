@@ -19,6 +19,24 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 /// Maximum number of send-bar history items persisted.
 pub const MAX_SEND_HISTORY: usize = 100;
 
+/// Default terminal monospace font size in logical points.
+pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = 13.5;
+
+/// Minimum allowed terminal font size.
+pub const MIN_TERMINAL_FONT_SIZE: f32 = 8.0;
+
+/// Maximum allowed terminal font size.
+pub const MAX_TERMINAL_FONT_SIZE: f32 = 32.0;
+
+/// Clamp a terminal font size to the valid range, falling back to the default on non-finite values.
+pub fn clamp_terminal_font_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE)
+    } else {
+        DEFAULT_TERMINAL_FONT_SIZE
+    }
+}
+
 /// Framing mode choice persisted in GUI profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FramingChoice {
@@ -80,6 +98,7 @@ pub struct UiPrefs {
     pub active_dock: DockTab,
     pub show_legacy_ports: bool,
     pub target_fps: u32,
+    pub terminal_font_size: f32,
     /// Session-only developer flag; NEVER persisted to `gui.json`.
     #[serde(skip)]
     pub mock_mode: bool,
@@ -98,6 +117,7 @@ impl Default for UiPrefs {
             active_dock: DockTab::Send,
             show_legacy_ports: false,
             target_fps: 60,
+            terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             mock_mode: false,
             auto_connect_last: false,
             confirm_on_exit: true,

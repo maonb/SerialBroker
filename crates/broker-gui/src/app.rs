@@ -2,11 +2,12 @@
 
 use crate::commands::GuiCommand;
 use crate::config::{
-    default_config_path, load_config, save_config_atomic, AppConfig, FramingChoice,
-    LineEndingChoice, RailTab, SavedVirtualPort, SessionProfile,
+    clamp_terminal_font_size, default_config_path, load_config, save_config_atomic, AppConfig,
+    FramingChoice, LineEndingChoice, RailTab, SavedVirtualPort, SessionProfile,
+    DEFAULT_TERMINAL_FONT_SIZE,
 };
 use crate::session::{ConnectionSession, DisplayFormat, GuiLogEntry, VirtualPortRuntime};
-use crate::terminal::{LineEnding, TermPos};
+use crate::terminal::{split_paste_chunks, LineEnding, TermPos};
 use crate::toast::ToastManager;
 use crate::ui;
 use broker_core::diagnostics::export_diagnostic_bundle;
@@ -18,8 +19,13 @@ use broker_core::{
     VirtualPortKind,
 };
 use eframe::egui;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+/// Inter-line pacing delay when sending multi-line clipboard pastes over UART
+/// so hardware RX FIFOs and target shells/bootloaders do not drop characters.
+pub const PASTE_LINE_DELAY: Duration = Duration::from_millis(25);
 
 /// Minimum frames per second for UI updates.
 pub const MIN_FPS: u32 = 30;
@@ -132,8 +138,14 @@ pub struct SerialBrokerApp {
     pub terminal_focused: bool,
     pub focus_terminal_next_frame: bool,
     pub drag_anchor: Option<TermPos>,
+    pub selection_anchor: Option<TermPos>,
     pub pending_paste: bool,
     pub focus_mode: bool,
+    /// Persistent OS clipboard handle (required on X11 to keep PRIMARY selection alive).
+    pub clipboard: Option<arboard::Clipboard>,
+    /// Queued line/chunk payloads for paced multi-line UART paste.
+    pub paste_queue: VecDeque<Vec<u8>>,
+    pub next_paste_at: Instant,
 
     /// Send bar input state.
     pub send_input: String,
@@ -178,8 +190,12 @@ impl SerialBrokerApp {
             terminal_focused: false,
             focus_terminal_next_frame: false,
             drag_anchor: None,
+            selection_anchor: None,
             pending_paste: false,
             focus_mode: false,
+            clipboard: None,
+            paste_queue: VecDeque::new(),
+            next_paste_at: Instant::now(),
             send_input: String::new(),
             display_format: DisplayFormat::Raw,
             filter_text: String::new(),
@@ -202,12 +218,15 @@ impl SerialBrokerApp {
 
         let mut app = Self::new_headless(fps);
         app.runtime = Some(rt);
+        app.clipboard = arboard::Clipboard::new().ok();
 
         let cfg_path = default_config_path();
         let (mut loaded_cfg, warn) = load_config(&cfg_path);
         // Mock mode is strictly per-run (CLI `--mock` only), never loaded from disk.
         loaded_cfg.ui.mock_mode = mock_mode;
         loaded_cfg.ui.target_fps = clamp_fps(loaded_cfg.ui.target_fps);
+        loaded_cfg.ui.terminal_font_size =
+            clamp_terminal_font_size(loaded_cfg.ui.terminal_font_size);
         app.config = loaded_cfg;
         app.config_path = Some(cfg_path);
         if let Some(msg) = warn {
@@ -408,6 +427,7 @@ impl SerialBrokerApp {
 
     /// Gracefully disconnect while preserving all saved virtual port definitions.
     pub fn disconnect(&mut self) {
+        self.paste_queue.clear();
         self.session.disconnect(self.runtime.as_ref());
         self.toasts.info("Disconnected");
     }
@@ -711,6 +731,20 @@ impl SerialBrokerApp {
             GuiCommand::ClearTerminal => {
                 self.session.terminal.clear();
             }
+            GuiCommand::ZoomIn => {
+                self.config.ui.terminal_font_size =
+                    clamp_terminal_font_size(self.config.ui.terminal_font_size + 1.0);
+                self.mark_config_dirty();
+            }
+            GuiCommand::ZoomOut => {
+                self.config.ui.terminal_font_size =
+                    clamp_terminal_font_size(self.config.ui.terminal_font_size - 1.0);
+                self.mark_config_dirty();
+            }
+            GuiCommand::ResetZoom => {
+                self.config.ui.terminal_font_size = DEFAULT_TERMINAL_FONT_SIZE;
+                self.mark_config_dirty();
+            }
             GuiCommand::FixPermissions => {
                 let dev = self.current_profile().effective_port_path().to_string();
                 let target = if dev.is_empty() {
@@ -744,6 +778,108 @@ impl SerialBrokerApp {
         }
     }
 
+    /// Sync selected terminal text to the Linux X11/Wayland PRIMARY selection
+    /// so middle-click paste works across SerialBroker and other apps.
+    pub fn sync_primary_selection(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use arboard::{LinuxClipboardKind, SetExtLinux};
+            if self.clipboard.is_none() {
+                self.clipboard = arboard::Clipboard::new().ok();
+            }
+            if let Some(ref mut cb) = self.clipboard {
+                let _ = cb
+                    .set()
+                    .clipboard(LinuxClipboardKind::Primary)
+                    .text(text.to_owned());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = text;
+        }
+    }
+
+    /// Read text for a middle-click paste: prefers Linux PRIMARY selection,
+    /// falling back to the standard OS clipboard.
+    pub fn read_middle_click_paste(&mut self) -> Option<String> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let cb = self.clipboard.as_mut()?;
+
+        #[cfg(target_os = "linux")]
+        {
+            use arboard::{GetExtLinux, LinuxClipboardKind};
+            if let Ok(primary) = cb.get().clipboard(LinuxClipboardKind::Primary).text() {
+                if !primary.is_empty() {
+                    return Some(primary);
+                }
+            }
+        }
+
+        cb.get_text().ok().filter(|s| !s.is_empty())
+    }
+
+    /// Read text directly from the standard OS clipboard (`Ctrl+C`).
+    pub fn read_clipboard_paste(&mut self) -> Option<String> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let cb = self.clipboard.as_mut()?;
+        cb.get_text().ok().filter(|s| !s.is_empty())
+    }
+
+    /// Enqueue single-line or multi-line paste text for paced UART transmission.
+    pub fn enqueue_paste(&mut self, text: &str, line_ending: LineEnding) {
+        let mut chunks = split_paste_chunks(text, line_ending).into_iter();
+        let Some(first) = chunks.next() else {
+            return;
+        };
+        if let Err(e) = self.send_raw_bytes(&first) {
+            self.toasts.warn(format!("Not connected: {e}"));
+            return;
+        }
+        let remaining: Vec<Vec<u8>> = chunks.collect();
+        if !remaining.is_empty() {
+            let total_chunks = remaining.len() + 1;
+            self.paste_queue.extend(remaining);
+            self.next_paste_at = Instant::now() + PASTE_LINE_DELAY;
+            self.toasts
+                .info(format!("Pasting {total_chunks} lines/chunks..."));
+        }
+    }
+
+    /// Pump one paced multi-line paste chunk when its inter-line delay has elapsed.
+    pub fn pump_paste_queue(&mut self) {
+        if self.paste_queue.is_empty() || Instant::now() < self.next_paste_at {
+            return;
+        }
+        if let Some(chunk) = self.paste_queue.pop_front() {
+            if let Err(e) = self.send_raw_bytes(&chunk) {
+                self.paste_queue.clear();
+                self.toasts.warn(format!("Paste aborted: {e}"));
+                return;
+            }
+            if !self.paste_queue.is_empty() {
+                self.next_paste_at = Instant::now() + PASTE_LINE_DELAY;
+            }
+        }
+    }
+
+    /// Cancel any in-flight multi-line paste.
+    pub fn cancel_paste(&mut self) {
+        if !self.paste_queue.is_empty() {
+            let dropped = self.paste_queue.len();
+            self.paste_queue.clear();
+            self.toasts
+                .info(format!("Cancelled paste ({dropped} chunks remaining)"));
+        }
+    }
+
     /// Handle global keyboard shortcuts (`Ctrl+Shift+*`, `Ctrl+B`, `Ctrl+J`, `F11`).
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let mut triggered = None;
@@ -766,6 +902,13 @@ impl SerialBrokerApp {
                 triggered = Some(GuiCommand::ToggleDock);
             } else if ctrl && !shift && i.key_pressed(egui::Key::Comma) {
                 triggered = Some(GuiCommand::OpenSettings);
+            } else if ctrl && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
+            {
+                triggered = Some(GuiCommand::ZoomIn);
+            } else if ctrl && !shift && i.key_pressed(egui::Key::Minus) {
+                triggered = Some(GuiCommand::ZoomOut);
+            } else if ctrl && !shift && i.key_pressed(egui::Key::Num0) {
+                triggered = Some(GuiCommand::ResetZoom);
             } else if i.key_pressed(egui::Key::F11) {
                 triggered = Some(GuiCommand::ToggleFocusMode);
             }
@@ -860,7 +1003,12 @@ impl Drop for SerialBrokerApp {
 
 impl eframe::App for SerialBrokerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(frame_interval(self.config.ui.target_fps));
+        if !self.paste_queue.is_empty() {
+            ctx.request_repaint_after(PASTE_LINE_DELAY);
+        } else {
+            ctx.request_repaint_after(frame_interval(self.config.ui.target_fps));
+        }
+        self.pump_paste_queue();
         self.poll_hotplug_ports();
 
         if let Some(ref handle) = self.session.handle {
