@@ -23,7 +23,7 @@ broker-core = { path = "crates/broker-core", version = "0.1.2" }
 async-trait = "0.1"
 bytes = { version = "1", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-crossterm = "0.28"
+crossterm = "0.29"
 eframe = "0.31"
 egui = "0.31"
 libc = "0.2"
