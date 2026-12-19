@@ -4,6 +4,13 @@ All notable changes to SerialBroker are documented in this file following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-19
+
+### Added
+- Clipboard paste support in `broker-gui` (`arboard`) with UART-safe inter-line pacing delays (25 ms) to prevent RX FIFO overflow on multi-line pastes.
+- Configurable terminal font size with safe clamping (`clamp_terminal_font_size`) and persistent settings.
+- Cross-platform monospace font discovery and fallback chain loader (`JetBrains Mono NL`, `Fira Code`, `DejaVu Sans Mono`, etc.) for Linux, macOS, and Windows.
+
 ## [0.1.2] - 2026-12-18
 
 ### Added
