@@ -4,7 +4,8 @@ use crate::app::{ActiveDialog, SerialBrokerApp};
 use crate::commands::GuiCommand;
 use crate::config::clamp_terminal_font_size;
 use crate::terminal::{
-    encode_terminal_event, LineEnding, TermPos, TerminalBuffer, TerminalInputAction, TERMINAL_BG,
+    encode_terminal_event_with_mode, LineEnding, TermPos, TerminalBuffer, TerminalInputAction,
+    MAX_TERM_COLS, MAX_TERM_ROWS, MIN_TERM_COLS, MIN_TERM_ROWS, TERMINAL_BG,
 };
 use broker_core::platform::active_lock_holder_pid;
 use eframe::egui;
@@ -312,6 +313,20 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         term_rect.max.x -= scrollbar_reserve;
     }
 
+    // Keep the 2D VT100 screen grid synchronized with the visible terminal pane dimensions.
+    if term_rect.width() > char_width * (MIN_TERM_COLS as f32)
+        && term_rect.height() > row_height * (MIN_TERM_ROWS as f32)
+    {
+        let fit_cols =
+            ((term_rect.width() / char_width).floor() as usize).clamp(MIN_TERM_COLS, MAX_TERM_COLS);
+        let fit_rows =
+            ((term_rect.height() / row_height).floor() as usize).clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
+        if (fit_rows, fit_cols) != app.session.terminal.size() {
+            app.session.terminal.resize(fit_rows, fit_cols);
+            ctx.request_repaint();
+        }
+    }
+
     let pos_to_term = |p: egui::Pos2, term: &TerminalBuffer| -> TermPos {
         let rel_row = ((p.y - first_row_top) / row_height).floor() as isize;
         let row = (visible_start as isize + rel_row).clamp(0, (total_rows - 1) as isize) as usize;
@@ -528,7 +543,8 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
             if paste_consumed && matches!(ev, egui::Event::Paste(_)) {
                 continue;
             }
-            match encode_terminal_event(ev, mods, line_ending) {
+            let app_cursor = app.session.terminal.application_cursor_keys();
+            match encode_terminal_event_with_mode(ev, mods, line_ending, app_cursor) {
                 TerminalInputAction::SendBytes(bytes) => {
                     // Pressing Ctrl+C (0x03) also aborts any in-flight multi-line paste.
                     if bytes == [0x03] && !app.paste_queue.is_empty() {

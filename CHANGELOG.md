@@ -4,6 +4,14 @@ All notable changes to SerialBroker are documented in this file following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-23
+
+### Added
+- Full 2D VT100/ANSI terminal emulator in `broker-gui` supporting full-screen TUI tools (`vi`, `vim`, `nano`, `less`, `htop`, `menuconfig`, `clear`):
+  - Primary and alternate screen buffers (`CSI ?1049h`/`l`, `?47h`/`l`, `?1047h`/`l`) preserving scrollback and cursor state.
+  - 2D cursor positioning (`CUP`/`HVP`, `CUU`/`CUD`/`CUF`/`CUB`, `VPA`, `RI`), scroll regions (`DECSTBM`), line/character insert & delete (`IL`/`DL`/`ICH`/`DCH`), and `ED`/`EL` (`clear` `CSI H 2J 3J`).
+  - Dynamic viewport resizing (`rows x cols`), SGR background/inverse/underline/256-color/TrueColor, DEC Special Graphics box-drawing, `DECCKM` application cursor keys, and `DSR`/`DA` cursor position responses.
+
 ## [0.1.5] - 2026-12-19
 
 ### Added

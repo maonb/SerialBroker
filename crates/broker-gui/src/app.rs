@@ -1026,6 +1026,9 @@ impl eframe::App for SerialBrokerApp {
                 }
                 BrokerEvent::RxData { seq, payload, .. } => {
                     self.session.terminal.push_bytes(&payload);
+                    for resp in self.session.terminal.drain_responses() {
+                        let _ = self.send_raw_bytes(&resp);
+                    }
                     self.session.push_log(GuiLogEntry {
                         seq,
                         text: format!("[{seq}] RX"),

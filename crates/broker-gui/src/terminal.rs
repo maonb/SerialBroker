@@ -4,11 +4,20 @@ use std::collections::VecDeque;
 
 use eframe::egui;
 
+/// Default terminal viewport rows (standard VT100 height).
+pub const DEFAULT_TERM_ROWS: usize = 24;
+
+/// Default terminal viewport columns (standard VT100 width).
+pub const DEFAULT_TERM_COLS: usize = 80;
+
+/// Minimum/maximum dynamically resized terminal dimensions.
+pub const MIN_TERM_ROWS: usize = 5;
+pub const MAX_TERM_ROWS: usize = 200;
+pub const MIN_TERM_COLS: usize = 20;
+pub const MAX_TERM_COLS: usize = 500;
+
 /// Maximum number of completed scrollback lines retained in the terminal buffer.
 pub const MAX_TERMINAL_LINES: usize = 2000;
-
-/// Maximum number of character cells on a single terminal line.
-pub const MAX_TERMINAL_LINE_CHARS: usize = 4096;
 
 /// Maximum parameter buffer length for a single CSI escape sequence.
 pub const MAX_CSI_PARAM_BYTES: usize = 64;
@@ -88,33 +97,276 @@ impl LineEnding {
     }
 }
 
-/// A styled text run within a completed terminal line.
+/// A styled text run within a completed scrollback line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalSpan {
     pub text: String,
     pub fg: egui::Color32,
+    pub bg: egui::Color32,
+    pub underline: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TermCell {
+    ch: char,
+    fg: egui::Color32,
+    bg: egui::Color32,
+    bold: bool,
+    dim: bool,
+    underline: bool,
+    inverse: bool,
+}
+
+impl Default for TermCell {
+    fn default() -> Self {
+        Self::blank(egui::Color32::TRANSPARENT)
+    }
+}
+
+impl TermCell {
+    fn blank(bg: egui::Color32) -> Self {
+        Self {
+            ch: ' ',
+            fg: TERMINAL_FG,
+            bg,
+            bold: false,
+            dim: false,
+            underline: false,
+            inverse: false,
+        }
+    }
+
+    fn is_default_blank(&self) -> bool {
+        self.ch == ' '
+            && self.bg == egui::Color32::TRANSPARENT
+            && !self.inverse
+            && !self.underline
+    }
+
+    fn effective_colors(&self) -> (egui::Color32, egui::Color32) {
+        let mut fg = if self.bold && self.fg == TERMINAL_FG {
+            egui::Color32::WHITE
+        } else {
+            self.fg
+        };
+        if self.dim {
+            fg = dim_color(fg);
+        }
+        let mut bg = self.bg;
+        if self.inverse {
+            let new_fg = if bg == egui::Color32::TRANSPARENT {
+                TERMINAL_BG
+            } else {
+                bg
+            };
+            let new_bg = fg;
+            fg = new_fg;
+            bg = new_bg;
+        }
+        (fg, bg)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SavedCursor {
+    row: usize,
+    col: usize,
+    fg_color: egui::Color32,
+    bg_color: egui::Color32,
+    bold: bool,
+    dim: bool,
+    underline: bool,
+    inverse: bool,
+    origin_mode: bool,
+    auto_wrap: bool,
+    g0_dec_graphics: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ScreenGrid {
+    rows: usize,
+    cols: usize,
+    cells: Vec<Vec<TermCell>>,
+    cursor_row: usize,
+    cursor_col: usize,
+    pending_wrap: bool,
+    scroll_top: usize,
+    scroll_bottom: usize,
+    saved_cursor: Option<SavedCursor>,
+}
+
+impl ScreenGrid {
+    fn new(rows: usize, cols: usize) -> Self {
+        let rows = rows.clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
+        let cols = cols.clamp(MIN_TERM_COLS, MAX_TERM_COLS);
+        Self {
+            rows,
+            cols,
+            cells: vec![vec![TermCell::default(); cols]; rows],
+            cursor_row: 0,
+            cursor_col: 0,
+            pending_wrap: false,
+            scroll_top: 0,
+            scroll_bottom: rows - 1,
+            saved_cursor: None,
+        }
+    }
+
+    fn clear_all(&mut self, bg: egui::Color32) {
+        let blank = TermCell::blank(bg);
+        for row in &mut self.cells {
+            row.fill(blank);
+        }
+        self.pending_wrap = false;
+    }
+
+    fn reset(&mut self) {
+        self.clear_all(egui::Color32::TRANSPARENT);
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows.saturating_sub(1);
+        self.saved_cursor = None;
+    }
+
+    fn resize(&mut self, new_rows: usize, new_cols: usize, mut scrollback_sink: Option<&mut VecDeque<Vec<TerminalSpan>>>) {
+        let new_rows = new_rows.clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
+        let new_cols = new_cols.clamp(MIN_TERM_COLS, MAX_TERM_COLS);
+
+        if new_cols != self.cols {
+            for row in &mut self.cells {
+                row.resize(new_cols, TermCell::default());
+            }
+            self.cols = new_cols;
+        }
+
+        if new_rows < self.rows {
+            // If cursor would fall below the new viewport, scroll top rows into scrollback.
+            let overflow = (self.cursor_row + 1).saturating_sub(new_rows);
+            if overflow > 0 {
+                if let Some(ref mut sb) = scrollback_sink {
+                    for row in self.cells.iter().take(overflow) {
+                        push_scrollback_row(sb, row);
+                    }
+                }
+                self.cells.drain(0..overflow);
+                self.cursor_row = self.cursor_row.saturating_sub(overflow);
+            }
+            self.cells.truncate(new_rows);
+            self.rows = new_rows;
+        } else if new_rows > self.rows {
+            let extra = new_rows - self.rows;
+            self.cells
+                .extend((0..extra).map(|_| vec![TermCell::default(); self.cols]));
+            self.rows = new_rows;
+        }
+
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows.saturating_sub(1);
+        self.cursor_row = self.cursor_row.min(self.rows.saturating_sub(1));
+        self.cursor_col = self.cursor_col.min(self.cols.saturating_sub(1));
+        self.pending_wrap = false;
+    }
+
+    fn visible_row_count(&self) -> usize {
+        let mut max_row = self.cursor_row;
+        for (idx, row) in self.cells.iter().enumerate().rev() {
+            if idx <= max_row {
+                break;
+            }
+            if row.iter().any(|c| !c.is_default_blank()) {
+                max_row = idx;
+                break;
+            }
+        }
+        (max_row + 1).min(self.rows)
+    }
+
+    fn scroll_up_region(&mut self, count: usize, bg: egui::Color32, mut scrollback_sink: Option<&mut VecDeque<Vec<TerminalSpan>>>) {
+        let top = self.scroll_top.min(self.rows.saturating_sub(1));
+        let bottom = self.scroll_bottom.min(self.rows.saturating_sub(1));
+        if top > bottom {
+            return;
+        }
+        let region_len = bottom - top + 1;
+        let n = count.min(region_len);
+        for _ in 0..n {
+            let removed = self.cells.remove(top);
+            if top == 0 {
+                if let Some(ref mut sb) = scrollback_sink {
+                    push_scrollback_row(sb, &removed);
+                }
+            }
+            self.cells.insert(bottom, vec![TermCell::blank(bg); self.cols]);
+        }
+    }
+
+    fn scroll_down_region(&mut self, count: usize, bg: egui::Color32) {
+        let top = self.scroll_top.min(self.rows.saturating_sub(1));
+        let bottom = self.scroll_bottom.min(self.rows.saturating_sub(1));
+        if top > bottom {
+            return;
+        }
+        let region_len = bottom - top + 1;
+        let n = count.min(region_len);
+        for _ in 0..n {
+            self.cells.remove(bottom);
+            self.cells.insert(top, vec![TermCell::blank(bg); self.cols]);
+        }
+    }
+}
+
+fn push_scrollback_row(scrollback: &mut VecDeque<Vec<TerminalSpan>>, row: &[TermCell]) {
+    if scrollback.len() >= MAX_TERMINAL_LINES {
+        scrollback.pop_front();
+    }
+    let trimmed_len = row_trimmed_len(row);
+    let spans = cells_to_spans(&row[..trimmed_len]);
+    scrollback.push_back(spans);
+}
+
+fn row_trimmed_len(row: &[TermCell]) -> usize {
+    row.iter()
+        .rposition(|c| !c.is_default_blank())
+        .map_or(0, |idx| idx + 1)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AnsiState {
     Normal,
     Escape,
+    EscCharset,
     Csi(Vec<u8>),
     Osc,
     OscEsc,
+    StringSeq,
+    StringSeqEsc,
 }
 
-/// Bounded VT100/ANSI stream emulator suitable for serial consoles (U-Boot, Linux shell, Zephyr, AT).
+/// Bounded VT100/ANSI 2D terminal emulator suitable for serial consoles, shells, and full-screen TUIs (`vi`, `nano`, `htop`, `clear`).
 pub struct TerminalBuffer {
+    /// Completed scrollback lines above the primary viewport.
     lines: VecDeque<Vec<TerminalSpan>>,
-    current_cells: Vec<(char, egui::Color32)>,
-    cursor_col: usize,
+    primary: ScreenGrid,
+    alternate: ScreenGrid,
+    in_alt_screen: bool,
     fg_color: egui::Color32,
+    bg_color: egui::Color32,
     bold: bool,
+    dim: bool,
+    underline: bool,
+    inverse: bool,
+    origin_mode: bool,
+    auto_wrap: bool,
+    cursor_visible: bool,
+    application_cursor_keys: bool,
+    g0_dec_graphics: bool,
     ansi_state: AnsiState,
     selection: Option<TerminalSelection>,
     /// Trailing incomplete UTF-8 bytes waiting for the next serial read chunk.
     utf8_pending: Vec<u8>,
+    /// Outbound terminal responses (e.g., DSR `\x1b[row;colR`, DA `\x1b[?1;2c`).
+    pending_responses: Vec<Vec<u8>>,
 }
 
 impl Default for TerminalBuffer {
@@ -124,30 +376,78 @@ impl Default for TerminalBuffer {
 }
 
 impl TerminalBuffer {
-    /// Create an empty terminal buffer with bounded scrollback capacity.
+    /// Create an empty terminal buffer with default 24x80 viewport and bounded scrollback.
     pub fn new() -> Self {
         Self {
             lines: VecDeque::with_capacity(MAX_TERMINAL_LINES),
-            current_cells: Vec::new(),
-            cursor_col: 0,
+            primary: ScreenGrid::new(DEFAULT_TERM_ROWS, DEFAULT_TERM_COLS),
+            alternate: ScreenGrid::new(DEFAULT_TERM_ROWS, DEFAULT_TERM_COLS),
+            in_alt_screen: false,
             fg_color: TERMINAL_FG,
+            bg_color: egui::Color32::TRANSPARENT,
             bold: false,
+            dim: false,
+            underline: false,
+            inverse: false,
+            origin_mode: false,
+            auto_wrap: true,
+            cursor_visible: true,
+            application_cursor_keys: false,
+            g0_dec_graphics: false,
             ansi_state: AnsiState::Normal,
             selection: None,
             utf8_pending: Vec::with_capacity(4),
+            pending_responses: Vec::new(),
         }
     }
 
-    /// Clear all scrollback lines, active line cells, selection, and ANSI parser state.
+    /// Current viewport dimensions `(rows, cols)`.
+    pub fn size(&self) -> (usize, usize) {
+        (self.primary.rows, self.primary.cols)
+    }
+
+    /// Whether DECCKM (Application Cursor Keys) mode is active.
+    pub fn application_cursor_keys(&self) -> bool {
+        self.application_cursor_keys
+    }
+
+    /// Drain any pending terminal query responses (e.g., DSR/DA) to send back over UART.
+    pub fn drain_responses(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_responses)
+    }
+
+    /// Resize both primary and alternate screen grids to match the GUI viewport.
+    pub fn resize(&mut self, new_rows: usize, new_cols: usize) {
+        let new_rows = new_rows.clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
+        let new_cols = new_cols.clamp(MIN_TERM_COLS, MAX_TERM_COLS);
+        if (new_rows, new_cols) == (self.primary.rows, self.primary.cols) {
+            return;
+        }
+        self.primary.resize(new_rows, new_cols, Some(&mut self.lines));
+        self.alternate.resize(new_rows, new_cols, None);
+    }
+
+    /// Clear all scrollback lines, screen grids, selection, and ANSI parser state.
     pub fn clear(&mut self) {
         self.lines.clear();
-        self.current_cells.clear();
-        self.cursor_col = 0;
+        self.primary.reset();
+        self.alternate.reset();
+        self.in_alt_screen = false;
         self.fg_color = TERMINAL_FG;
+        self.bg_color = egui::Color32::TRANSPARENT;
         self.bold = false;
+        self.dim = false;
+        self.underline = false;
+        self.inverse = false;
+        self.origin_mode = false;
+        self.auto_wrap = true;
+        self.cursor_visible = true;
+        self.application_cursor_keys = false;
+        self.g0_dec_graphics = false;
         self.ansi_state = AnsiState::Normal;
         self.selection = None;
         self.utf8_pending.clear();
+        self.pending_responses.clear();
     }
 
     /// Feed incoming serial bytes into the terminal stream emulator,
@@ -209,25 +509,62 @@ impl TerminalBuffer {
         }
     }
 
-    /// Current horizontal cursor column on the active line.
+    /// Current horizontal cursor column on the active screen.
     #[allow(dead_code)]
     pub fn cursor_col(&self) -> usize {
-        self.cursor_col
+        self.active_screen().cursor_col
     }
 
-    /// Total number of lines (completed + active line).
+    /// Current vertical cursor row on the active screen (0-indexed).
+    #[allow(dead_code)]
+    pub fn cursor_row(&self) -> usize {
+        self.active_screen().cursor_row
+    }
+
+    fn active_screen(&self) -> &ScreenGrid {
+        if self.in_alt_screen {
+            &self.alternate
+        } else {
+            &self.primary
+        }
+    }
+
+    fn active_screen_mut(&mut self) -> &mut ScreenGrid {
+        if self.in_alt_screen {
+            &mut self.alternate
+        } else {
+            &mut self.primary
+        }
+    }
+
+    fn scrollback_offset(&self) -> usize {
+        if self.in_alt_screen {
+            0
+        } else {
+            self.lines.len()
+        }
+    }
+
+    /// Total number of displayable lines (scrollback + active screen rows).
     pub fn line_count(&self) -> usize {
-        self.lines.len() + 1
+        if self.in_alt_screen {
+            self.alternate.rows
+        } else {
+            self.lines.len() + self.primary.visible_row_count()
+        }
     }
 
     /// Number of character cells on row `row`.
     pub fn row_len(&self, row: usize) -> usize {
-        if let Some(spans) = self.lines.get(row) {
-            spans.iter().map(|s| s.text.chars().count()).sum()
-        } else if row == self.lines.len() {
-            self.current_cells.len()
+        let sb_len = self.scrollback_offset();
+        if row < sb_len {
+            self.lines[row].iter().map(|s| s.text.chars().count()).sum()
         } else {
-            0
+            let screen_row = row - sb_len;
+            self.active_screen()
+                .cells
+                .get(screen_row)
+                .map_or(0, |r| row_trimmed_len(r))
         }
     }
 
@@ -246,9 +583,9 @@ impl TerminalBuffer {
         self.selection.is_some_and(|s| !s.is_empty())
     }
 
-    /// Select all text across scrollback and active line.
+    /// Select all text across scrollback and active screen.
     pub fn select_all(&mut self) {
-        let last_row = self.lines.len();
+        let last_row = self.line_count().saturating_sub(1);
         let last_col = self.row_len(last_row);
         if last_row == 0 && last_col == 0 {
             self.selection = None;
@@ -265,7 +602,7 @@ impl TerminalBuffer {
 
     /// Select an entire row by index.
     pub fn select_line(&mut self, row: usize) {
-        let clamped_row = row.min(self.lines.len());
+        let clamped_row = row.min(self.line_count().saturating_sub(1));
         let end_col = self.row_len(clamped_row);
         self.selection = Some(TerminalSelection {
             anchor: TermPos {
@@ -281,7 +618,7 @@ impl TerminalBuffer {
 
     /// Select the contiguous non-whitespace word around `pos`.
     pub fn select_word_at(&mut self, pos: TermPos) {
-        let row = pos.row.min(self.lines.len());
+        let row = pos.row.min(self.line_count().saturating_sub(1));
         let chars = self.row_chars(row);
         if chars.is_empty() {
             self.selection = None;
@@ -316,7 +653,7 @@ impl TerminalBuffer {
             return None;
         }
         let (start, end) = sel.ordered();
-        let max_row = self.lines.len();
+        let max_row = self.line_count().saturating_sub(1);
         let start_row = start.row.min(max_row);
         let end_row = end.row.min(max_row);
 
@@ -349,17 +686,17 @@ impl TerminalBuffer {
         }
     }
 
-    /// Extract plain text across scrollback and active line (for Copy All and tests).
+    /// Extract plain text across scrollback and active screen (for Copy All and tests).
     pub fn plain_text(&self) -> String {
         let mut out = String::new();
-        for line in &self.lines {
-            for span in line {
-                out.push_str(&span.text);
+        let total = self.line_count();
+        for row in 0..total {
+            if row > 0 {
+                out.push('\n');
             }
-            out.push('\n');
-        }
-        for (ch, _) in &self.current_cells {
-            out.push(*ch);
+            for ch in self.row_chars(row) {
+                out.push(ch);
+            }
         }
         out
     }
@@ -372,32 +709,55 @@ impl TerminalBuffer {
         show_cursor: bool,
     ) -> egui::text::LayoutJob {
         let mut job = egui::text::LayoutJob::default();
-        let is_active_row = row == self.lines.len();
+        let sb_len = self.scrollback_offset();
 
-        let row_cells: Vec<(char, egui::Color32)> = if let Some(spans) = self.lines.get(row) {
+        let row_cells: Vec<TermCell> = if row < sb_len {
             let mut cells = Vec::new();
-            for span in spans {
+            for span in &self.lines[row] {
                 for ch in span.text.chars() {
-                    cells.push((ch, span.fg));
+                    cells.push(TermCell {
+                        ch,
+                        fg: span.fg,
+                        bg: span.bg,
+                        bold: false,
+                        dim: false,
+                        underline: span.underline,
+                        inverse: false,
+                    });
                 }
             }
             cells
-        } else if is_active_row {
-            self.current_cells.clone()
         } else {
-            Vec::new()
+            let screen_row = row - sb_len;
+            self.active_screen()
+                .cells
+                .get(screen_row)
+                .cloned()
+                .unwrap_or_default()
         };
 
-        let sel_range = self.selection_cols_for_row(row, row_cells.len());
-        let cursor_col = if is_active_row && show_cursor {
-            Some(self.cursor_col.min(MAX_TERMINAL_LINE_CHARS))
+        let is_cursor_row = if row >= sb_len && show_cursor && self.cursor_visible {
+            (row - sb_len) == self.active_screen().cursor_row
+        } else {
+            false
+        };
+
+        let cursor_col = if is_cursor_row {
+            Some(
+                self.active_screen()
+                    .cursor_col
+                    .min(self.active_screen().cols.saturating_sub(1)),
+            )
         } else {
             None
         };
 
+        let trimmed_len = row_trimmed_len(&row_cells);
+        let sel_range = self.selection_cols_for_row(row, trimmed_len);
+
         let display_len = match cursor_col {
-            Some(c) => row_cells.len().max(c + 1),
-            None => row_cells.len(),
+            Some(c) => trimmed_len.max(c + 1),
+            None => trimmed_len,
         };
 
         if display_len == 0 {
@@ -422,9 +782,11 @@ impl TerminalBuffer {
         let mut run_text = String::new();
         let mut run_fg = TERMINAL_FG;
         let mut run_bg = egui::Color32::TRANSPARENT;
+        let mut run_underline = false;
 
         for col in 0..display_len {
-            let (ch, base_fg) = row_cells.get(col).copied().unwrap_or((' ', TERMINAL_FG));
+            let cell = row_cells.get(col).copied().unwrap_or_default();
+            let (base_fg, base_bg) = cell.effective_colors();
             let is_cursor = cursor_col == Some(col);
             let is_selected = sel_range.is_some_and(|(s, e)| col >= s && col < e);
 
@@ -433,10 +795,11 @@ impl TerminalBuffer {
             } else if is_selected {
                 (base_fg, SELECTION_BG)
             } else {
-                (base_fg, egui::Color32::TRANSPARENT)
+                (base_fg, base_bg)
             };
+            let ul = cell.underline && !is_cursor;
 
-            if !run_text.is_empty() && (fg != run_fg || bg != run_bg) {
+            if !run_text.is_empty() && (fg != run_fg || bg != run_bg || ul != run_underline) {
                 job.append(
                     &run_text,
                     0.0,
@@ -444,6 +807,11 @@ impl TerminalBuffer {
                         font_id: font_id.clone(),
                         color: run_fg,
                         background: run_bg,
+                        underline: if run_underline {
+                            egui::Stroke::new(1.0_f32, run_fg)
+                        } else {
+                            egui::Stroke::NONE
+                        },
                         ..Default::default()
                     },
                 );
@@ -452,8 +820,9 @@ impl TerminalBuffer {
             if run_text.is_empty() {
                 run_fg = fg;
                 run_bg = bg;
+                run_underline = ul;
             }
-            run_text.push(ch);
+            run_text.push(cell.ch);
         }
 
         if !run_text.is_empty() {
@@ -464,6 +833,11 @@ impl TerminalBuffer {
                     font_id: font_id.clone(),
                     color: run_fg,
                     background: run_bg,
+                    underline: if run_underline {
+                        egui::Stroke::new(1.0_f32, run_fg)
+                    } else {
+                        egui::Stroke::NONE
+                    },
                     ..Default::default()
                 },
             );
@@ -473,12 +847,17 @@ impl TerminalBuffer {
     }
 
     fn row_chars(&self, row: usize) -> Vec<char> {
-        if let Some(spans) = self.lines.get(row) {
-            spans.iter().flat_map(|s| s.text.chars()).collect()
-        } else if row == self.lines.len() {
-            self.current_cells.iter().map(|(ch, _)| *ch).collect()
+        let sb_len = self.scrollback_offset();
+        if row < sb_len {
+            self.lines[row].iter().flat_map(|s| s.text.chars()).collect()
         } else {
-            Vec::new()
+            let screen_row = row - sb_len;
+            if let Some(r) = self.active_screen().cells.get(screen_row) {
+                let len = row_trimmed_len(r);
+                r[..len].iter().map(|c| c.ch).collect()
+            } else {
+                Vec::new()
+            }
         }
     }
 
@@ -504,46 +883,147 @@ impl TerminalBuffer {
         Some((from, to))
     }
 
-    fn effective_fg(&self) -> egui::Color32 {
-        if self.bold && self.fg_color == TERMINAL_FG {
-            egui::Color32::WHITE
+    fn line_feed(&mut self) {
+        let bg = self.bg_color;
+        let in_alt = self.in_alt_screen;
+        if in_alt {
+            let screen = &mut self.alternate;
+            screen.pending_wrap = false;
+            if screen.cursor_row == screen.scroll_bottom {
+                screen.scroll_up_region(1, bg, None);
+            } else if screen.cursor_row + 1 < screen.rows {
+                screen.cursor_row += 1;
+            }
         } else {
-            self.fg_color
-        }
-    }
-
-    fn commit_current_line(&mut self) {
-        if self.lines.len() >= MAX_TERMINAL_LINES {
-            self.lines.pop_front();
-            if let Some(ref mut sel) = self.selection {
-                if sel.anchor.row == 0 && sel.head.row == 0 {
-                    self.selection = None;
-                } else {
-                    sel.anchor.row = sel.anchor.row.saturating_sub(1);
-                    sel.head.row = sel.head.row.saturating_sub(1);
+            let screen = &mut self.primary;
+            screen.pending_wrap = false;
+            if screen.cursor_row == screen.scroll_bottom {
+                let prev_sb = self.lines.len();
+                screen.scroll_up_region(1, bg, Some(&mut self.lines));
+                if prev_sb >= MAX_TERMINAL_LINES {
+                    if let Some(ref mut sel) = self.selection {
+                        if sel.anchor.row == 0 && sel.head.row == 0 {
+                            self.selection = None;
+                        } else {
+                            sel.anchor.row = sel.anchor.row.saturating_sub(1);
+                            sel.head.row = sel.head.row.saturating_sub(1);
+                        }
+                    }
                 }
+            } else if screen.cursor_row + 1 < screen.rows {
+                screen.cursor_row += 1;
             }
         }
-        let spans = cells_to_spans(&self.current_cells);
-        self.lines.push_back(spans);
-        self.current_cells.clear();
-        self.cursor_col = 0;
     }
 
-    fn write_printable(&mut self, ch: char) {
-        if self.cursor_col >= MAX_TERMINAL_LINE_CHARS {
-            return;
-        }
-        let fg = self.effective_fg();
-        while self.current_cells.len() < self.cursor_col {
-            self.current_cells.push((' ', TERMINAL_FG));
-        }
-        if self.cursor_col < self.current_cells.len() {
-            self.current_cells[self.cursor_col] = (ch, fg);
+    fn reverse_index(&mut self) {
+        let bg = self.bg_color;
+        let screen = self.active_screen_mut();
+        screen.pending_wrap = false;
+        if screen.cursor_row == screen.scroll_top {
+            screen.scroll_down_region(1, bg);
         } else {
-            self.current_cells.push((ch, fg));
+            screen.cursor_row = screen.cursor_row.saturating_sub(1);
         }
-        self.cursor_col += 1;
+    }
+
+    fn write_printable(&mut self, raw_ch: char) {
+        let ch = if self.g0_dec_graphics {
+            map_dec_special_graphics(raw_ch)
+        } else {
+            raw_ch
+        };
+        let cell = TermCell {
+            ch,
+            fg: self.fg_color,
+            bg: self.bg_color,
+            bold: self.bold,
+            dim: self.dim,
+            underline: self.underline,
+            inverse: self.inverse,
+        };
+
+        let auto_wrap = self.auto_wrap;
+        let needs_wrap = {
+            let s = self.active_screen();
+            s.pending_wrap && auto_wrap
+        };
+        if needs_wrap {
+            self.active_screen_mut().cursor_col = 0;
+            self.line_feed();
+        }
+
+        let screen = self.active_screen_mut();
+        let row = screen.cursor_row.min(screen.rows.saturating_sub(1));
+        let col = screen.cursor_col.min(screen.cols.saturating_sub(1));
+        screen.cells[row][col] = cell;
+
+        if col + 1 < screen.cols {
+            screen.cursor_col = col + 1;
+            screen.pending_wrap = false;
+        } else {
+            screen.cursor_col = screen.cols.saturating_sub(1);
+            screen.pending_wrap = auto_wrap;
+        }
+    }
+
+    fn save_cursor(&mut self) {
+        let saved = {
+            let s = self.active_screen();
+            SavedCursor {
+                row: s.cursor_row,
+                col: s.cursor_col,
+                fg_color: self.fg_color,
+                bg_color: self.bg_color,
+                bold: self.bold,
+                dim: self.dim,
+                underline: self.underline,
+                inverse: self.inverse,
+                origin_mode: self.origin_mode,
+                auto_wrap: self.auto_wrap,
+                g0_dec_graphics: self.g0_dec_graphics,
+            }
+        };
+        self.active_screen_mut().saved_cursor = Some(saved);
+    }
+
+    fn restore_cursor(&mut self) {
+        if let Some(saved) = self.active_screen().saved_cursor {
+            let s = self.active_screen_mut();
+            s.cursor_row = saved.row.min(s.rows.saturating_sub(1));
+            s.cursor_col = saved.col.min(s.cols.saturating_sub(1));
+            s.pending_wrap = false;
+            self.fg_color = saved.fg_color;
+            self.bg_color = saved.bg_color;
+            self.bold = saved.bold;
+            self.dim = saved.dim;
+            self.underline = saved.underline;
+            self.inverse = saved.inverse;
+            self.origin_mode = saved.origin_mode;
+            self.auto_wrap = saved.auto_wrap;
+            self.g0_dec_graphics = saved.g0_dec_graphics;
+        }
+    }
+
+    fn enter_alt_screen(&mut self, save_cursor: bool) {
+        if save_cursor {
+            self.save_cursor();
+        }
+        if !self.in_alt_screen {
+            self.in_alt_screen = true;
+            self.alternate.reset();
+            self.selection = None;
+        }
+    }
+
+    fn exit_alt_screen(&mut self, restore_cursor: bool) {
+        if self.in_alt_screen {
+            self.in_alt_screen = false;
+            self.selection = None;
+        }
+        if restore_cursor {
+            self.restore_cursor();
+        }
     }
 
     fn process_char(&mut self, ch: char) {
@@ -551,26 +1031,56 @@ impl TerminalBuffer {
         match state {
             AnsiState::Normal => match ch {
                 '\x1b' => self.ansi_state = AnsiState::Escape,
-                '\r' => self.cursor_col = 0,
-                '\n' => self.commit_current_line(),
-                '\x08' | '\x7f' => self.cursor_col = self.cursor_col.saturating_sub(1),
-                '\t' => {
-                    let spaces = 8 - (self.cursor_col % 8);
-                    for _ in 0..spaces {
-                        self.write_printable(' ');
-                    }
+                '\r' => {
+                    let s = self.active_screen_mut();
+                    s.cursor_col = 0;
+                    s.pending_wrap = false;
                 }
-                '\x07' => {}
+                '\n' | '\x0b' | '\x0c' => self.line_feed(),
+                '\x08' => {
+                    let s = self.active_screen_mut();
+                    s.cursor_col = s.cursor_col.saturating_sub(1);
+                    s.pending_wrap = false;
+                }
+                '\t' => {
+                    let s = self.active_screen_mut();
+                    let next_tab = ((s.cursor_col / 8) + 1) * 8;
+                    s.cursor_col = next_tab.min(s.cols.saturating_sub(1));
+                    s.pending_wrap = false;
+                }
+                '\x07' | '\x7f' => {}
                 c if c.is_control() => {}
                 c => self.write_printable(c),
             },
             AnsiState::Escape => match ch {
                 '[' => self.ansi_state = AnsiState::Csi(Vec::new()),
                 ']' => self.ansi_state = AnsiState::Osc,
-                _ => self.ansi_state = AnsiState::Normal,
+                'P' | '^' | '_' | 'X' => self.ansi_state = AnsiState::StringSeq,
+                '(' | ')' | '*' | '+' => self.ansi_state = AnsiState::EscCharset,
+                '7' => self.save_cursor(),
+                '8' => self.restore_cursor(),
+                'D' => self.line_feed(),
+                'E' => {
+                    self.active_screen_mut().cursor_col = 0;
+                    self.line_feed();
+                }
+                'M' => self.reverse_index(),
+                'c' => self.clear(),
+                _ => {}
             },
+            AnsiState::EscCharset => {
+                // Only track G0 designation (`0` = DEC Special Graphics, `B` = ASCII)
+                if ch == '0' {
+                    self.g0_dec_graphics = true;
+                } else if ch == 'B' {
+                    self.g0_dec_graphics = false;
+                }
+                self.ansi_state = AnsiState::Normal;
+            }
             AnsiState::Csi(mut params) => {
-                if ('@'..='~').contains(&ch) {
+                if ch == '\x1b' {
+                    self.ansi_state = AnsiState::Escape;
+                } else if ('@'..='~').contains(&ch) {
                     self.execute_csi(&params, ch);
                     self.ansi_state = AnsiState::Normal;
                 } else if params.len() < MAX_CSI_PARAM_BYTES && ch.is_ascii() {
@@ -592,87 +1102,457 @@ impl TerminalBuffer {
                     self.ansi_state = AnsiState::Osc;
                 }
             }
+            AnsiState::StringSeq => match ch {
+                '\x07' => self.ansi_state = AnsiState::Normal,
+                '\x1b' => self.ansi_state = AnsiState::StringSeqEsc,
+                _ => self.ansi_state = AnsiState::StringSeq,
+            },
+            AnsiState::StringSeqEsc => {
+                if ch == '\\' {
+                    self.ansi_state = AnsiState::Normal;
+                } else {
+                    self.ansi_state = AnsiState::StringSeq;
+                }
+            }
         }
     }
 
     fn execute_csi(&mut self, params: &[u8], final_byte: char) {
-        let param_str = String::from_utf8_lossy(params);
-        let cleaned = param_str.trim_start_matches('?');
+        let raw = String::from_utf8_lossy(params);
+        let is_private_q = raw.starts_with('?');
+        let is_private_gt = raw.starts_with('>');
+        let cleaned = raw.trim_start_matches(['?', '>', '<', '=']);
+
+        if is_private_gt {
+            // Secondary DA (`CSI > c`) or similar: ignore cleanly.
+            return;
+        }
+
+        if is_private_q {
+            self.execute_dec_private(cleaned, final_byte);
+            return;
+        }
+
+        let nums: Vec<usize> = if cleaned.is_empty() {
+            Vec::new()
+        } else {
+            cleaned
+                .split(';')
+                .map(|p| p.parse::<usize>().unwrap_or(0))
+                .collect()
+        };
+        let p0 = nums.first().copied().unwrap_or(0);
+        let p1 = nums.get(1).copied().unwrap_or(0);
 
         match final_byte {
-            'm' => {
-                if cleaned.is_empty() {
-                    self.fg_color = TERMINAL_FG;
-                    self.bold = false;
-                    return;
-                }
-                for part in cleaned.split(';') {
-                    let code: u16 = part.parse().unwrap_or(0);
-                    match code {
-                        0 => {
-                            self.fg_color = TERMINAL_FG;
-                            self.bold = false;
-                        }
-                        1 => self.bold = true,
-                        22 => self.bold = false,
-                        30..=37 => self.fg_color = ansi_standard_color(code - 30, self.bold),
-                        39 => self.fg_color = TERMINAL_FG,
-                        90..=97 => self.fg_color = ansi_standard_color(code - 90, true),
-                        _ => {}
-                    }
-                }
+            'm' => self.execute_sgr(cleaned),
+            'A' => {
+                let n = p0.max(1);
+                let s = self.active_screen_mut();
+                let top_bound = if s.cursor_row >= s.scroll_top {
+                    s.scroll_top
+                } else {
+                    0
+                };
+                s.cursor_row = s.cursor_row.saturating_sub(n).max(top_bound);
+                s.pending_wrap = false;
+            }
+            'B' => {
+                let n = p0.max(1);
+                let s = self.active_screen_mut();
+                let bot_bound = if s.cursor_row <= s.scroll_bottom {
+                    s.scroll_bottom
+                } else {
+                    s.rows.saturating_sub(1)
+                };
+                s.cursor_row = (s.cursor_row + n).min(bot_bound);
+                s.pending_wrap = false;
+            }
+            'C' => {
+                let n = p0.max(1);
+                let s = self.active_screen_mut();
+                s.cursor_col = (s.cursor_col + n).min(s.cols.saturating_sub(1));
+                s.pending_wrap = false;
+            }
+            'D' => {
+                let n = p0.max(1);
+                let s = self.active_screen_mut();
+                s.cursor_col = s.cursor_col.saturating_sub(n);
+                s.pending_wrap = false;
+            }
+            'E' => {
+                let n = p0.max(1);
+                let s = self.active_screen_mut();
+                s.cursor_row = (s.cursor_row + n).min(s.rows.saturating_sub(1));
+                s.cursor_col = 0;
+                s.pending_wrap = false;
+            }
+            'F' => {
+                let n = p0.max(1);
+                let s = self.active_screen_mut();
+                s.cursor_row = s.cursor_row.saturating_sub(n);
+                s.cursor_col = 0;
+                s.pending_wrap = false;
+            }
+            'G' | '`' => {
+                let col = p0.max(1);
+                let s = self.active_screen_mut();
+                s.cursor_col = (col - 1).min(s.cols.saturating_sub(1));
+                s.pending_wrap = false;
+            }
+            'd' => {
+                let row = p0.max(1);
+                let origin = self.origin_mode;
+                let s = self.active_screen_mut();
+                let target = if origin {
+                    (s.scroll_top + row - 1).min(s.scroll_bottom)
+                } else {
+                    (row - 1).min(s.rows.saturating_sub(1))
+                };
+                s.cursor_row = target;
+                s.pending_wrap = false;
+            }
+            'H' | 'f' => {
+                let row = p0.max(1);
+                let col = p1.max(1);
+                let origin = self.origin_mode;
+                let s = self.active_screen_mut();
+                let target_row = if origin {
+                    (s.scroll_top + row - 1).min(s.scroll_bottom)
+                } else {
+                    (row - 1).min(s.rows.saturating_sub(1))
+                };
+                s.cursor_row = target_row;
+                s.cursor_col = (col - 1).min(s.cols.saturating_sub(1));
+                s.pending_wrap = false;
             }
             'K' => {
-                let mode: u16 = cleaned.parse().unwrap_or(0);
-                match mode {
+                let bg = self.bg_color;
+                let blank = TermCell::blank(bg);
+                let s = self.active_screen_mut();
+                let r = s.cursor_row.min(s.rows.saturating_sub(1));
+                let c = s.cursor_col.min(s.cols.saturating_sub(1));
+                match p0 {
+                    0 => s.cells[r][c..].fill(blank),
+                    1 => s.cells[r][..=c].fill(blank),
+                    2 => s.cells[r].fill(blank),
+                    _ => {}
+                }
+                s.pending_wrap = false;
+            }
+            'J' => {
+                let bg = self.bg_color;
+                let blank = TermCell::blank(bg);
+                let in_alt = self.in_alt_screen;
+                if p0 == 3 && !in_alt {
+                    self.lines.clear();
+                    self.selection = None;
+                }
+                let s = self.active_screen_mut();
+                let r = s.cursor_row.min(s.rows.saturating_sub(1));
+                let c = s.cursor_col.min(s.cols.saturating_sub(1));
+                match p0 {
                     0 => {
-                        let cut = self.cursor_col.min(self.current_cells.len());
-                        self.current_cells.truncate(cut);
-                    }
-                    1 => {
-                        let end = self.cursor_col.min(self.current_cells.len());
-                        for cell in &mut self.current_cells[..end] {
-                            *cell = (' ', TERMINAL_FG);
+                        s.cells[r][c..].fill(blank);
+                        for row in (r + 1)..s.rows {
+                            s.cells[row].fill(blank);
                         }
                     }
-                    2 => {
-                        self.current_cells.clear();
-                        self.cursor_col = 0;
+                    1 => {
+                        for row in s.cells.iter_mut().take(r) {
+                            row.fill(blank);
+                        }
+                        s.cells[r][..=c].fill(blank);
+                    }
+                    2 | 3 => {
+                        s.clear_all(bg);
                     }
                     _ => {}
                 }
+                s.pending_wrap = false;
             }
-            'J' => {
-                let mode: u16 = cleaned.parse().unwrap_or(0);
-                if mode == 2 || mode == 3 {
-                    self.lines.clear();
-                    self.current_cells.clear();
-                    self.cursor_col = 0;
-                    self.selection = None;
-                } else if mode == 0 {
-                    let cut = self.cursor_col.min(self.current_cells.len());
-                    self.current_cells.truncate(cut);
+            'L' => {
+                let n = p0.max(1);
+                let bg = self.bg_color;
+                let s = self.active_screen_mut();
+                if s.cursor_row >= s.scroll_top && s.cursor_row <= s.scroll_bottom {
+                    let count = n.min(s.scroll_bottom - s.cursor_row + 1);
+                    for _ in 0..count {
+                        s.cells.remove(s.scroll_bottom);
+                        s.cells.insert(s.cursor_row, vec![TermCell::blank(bg); s.cols]);
+                    }
+                }
+                s.cursor_col = 0;
+                s.pending_wrap = false;
+            }
+            'M' => {
+                let n = p0.max(1);
+                let bg = self.bg_color;
+                let s = self.active_screen_mut();
+                if s.cursor_row >= s.scroll_top && s.cursor_row <= s.scroll_bottom {
+                    let count = n.min(s.scroll_bottom - s.cursor_row + 1);
+                    for _ in 0..count {
+                        s.cells.remove(s.cursor_row);
+                        s.cells
+                            .insert(s.scroll_bottom, vec![TermCell::blank(bg); s.cols]);
+                    }
+                }
+                s.cursor_col = 0;
+                s.pending_wrap = false;
+            }
+            '@' => {
+                let n = p0.max(1);
+                let bg = self.bg_color;
+                let blank = TermCell::blank(bg);
+                let s = self.active_screen_mut();
+                let r = s.cursor_row.min(s.rows.saturating_sub(1));
+                let c = s.cursor_col.min(s.cols.saturating_sub(1));
+                let count = n.min(s.cols - c);
+                let row = &mut s.cells[r];
+                row.copy_within(c..(s.cols - count), c + count);
+                row[c..(c + count)].fill(blank);
+                s.pending_wrap = false;
+            }
+            'P' => {
+                let n = p0.max(1);
+                let bg = self.bg_color;
+                let blank = TermCell::blank(bg);
+                let s = self.active_screen_mut();
+                let r = s.cursor_row.min(s.rows.saturating_sub(1));
+                let c = s.cursor_col.min(s.cols.saturating_sub(1));
+                let count = n.min(s.cols - c);
+                let row = &mut s.cells[r];
+                row.copy_within((c + count)..s.cols, c);
+                row[(s.cols - count)..].fill(blank);
+                s.pending_wrap = false;
+            }
+            'X' => {
+                let n = p0.max(1);
+                let bg = self.bg_color;
+                let blank = TermCell::blank(bg);
+                let s = self.active_screen_mut();
+                let r = s.cursor_row.min(s.rows.saturating_sub(1));
+                let c = s.cursor_col.min(s.cols.saturating_sub(1));
+                let end = (c + n).min(s.cols);
+                s.cells[r][c..end].fill(blank);
+                s.pending_wrap = false;
+            }
+            'S' => {
+                let n = p0.max(1);
+                let bg = self.bg_color;
+                let in_alt = self.in_alt_screen;
+                if in_alt {
+                    self.alternate.scroll_up_region(n, bg, None);
+                } else {
+                    self.primary.scroll_up_region(n, bg, Some(&mut self.lines));
                 }
             }
-            'D' => {
-                let n: usize = cleaned.parse().unwrap_or(1).max(1);
-                self.cursor_col = self.cursor_col.saturating_sub(n);
+            'T' => {
+                let n = p0.max(1);
+                let bg = self.bg_color;
+                self.active_screen_mut().scroll_down_region(n, bg);
             }
-            'C' => {
-                let n: usize = cleaned.parse().unwrap_or(1).max(1);
-                self.cursor_col = (self.cursor_col + n).min(self.current_cells.len());
-            }
-            'G' => {
-                let col: usize = cleaned.parse().unwrap_or(1).max(1);
-                self.cursor_col = (col - 1).min(self.current_cells.len());
-            }
-            'H' | 'f' => {
-                // Cursor home on empty/top-left clears active line cursor position.
-                if cleaned.is_empty() || cleaned == "1;1" {
-                    self.cursor_col = 0;
+            'r' => {
+                let origin = self.origin_mode;
+                let s = self.active_screen_mut();
+                let top = if p0 == 0 { 1 } else { p0 };
+                let bot = if p1 == 0 { s.rows } else { p1.min(s.rows) };
+                if top < bot {
+                    s.scroll_top = top - 1;
+                    s.scroll_bottom = bot - 1;
+                } else {
+                    s.scroll_top = 0;
+                    s.scroll_bottom = s.rows.saturating_sub(1);
                 }
+                s.cursor_row = if origin { s.scroll_top } else { 0 };
+                s.cursor_col = 0;
+                s.pending_wrap = false;
+            }
+            's' => self.save_cursor(),
+            'u' => self.restore_cursor(),
+            'n' => match p0 {
+                5 => self.pending_responses.push(b"\x1b[0n".to_vec()),
+                6 => {
+                    let s = self.active_screen();
+                    let resp = format!("\x1b[{};{}R", s.cursor_row + 1, s.cursor_col + 1);
+                    self.pending_responses.push(resp.into_bytes());
+                }
+                _ => {}
+            },
+            'c' if p0 == 0 => {
+                self.pending_responses.push(b"\x1b[?1;2c".to_vec());
             }
             _ => {}
+        }
+    }
+
+    fn execute_dec_private(&mut self, cleaned: &str, final_byte: char) {
+        let enable = match final_byte {
+            'h' => true,
+            'l' => false,
+            _ => return,
+        };
+        for part in cleaned.split(';') {
+            let Ok(mode) = part.parse::<u16>() else {
+                continue;
+            };
+            match mode {
+                1 => self.application_cursor_keys = enable,
+                6 => {
+                    self.origin_mode = enable;
+                    let s = self.active_screen_mut();
+                    s.cursor_row = if enable { s.scroll_top } else { 0 };
+                    s.cursor_col = 0;
+                    s.pending_wrap = false;
+                }
+                7 => self.auto_wrap = enable,
+                25 => self.cursor_visible = enable,
+                47 | 1047 => {
+                    if enable {
+                        self.enter_alt_screen(false);
+                    } else {
+                        self.exit_alt_screen(false);
+                    }
+                }
+                1049 => {
+                    if enable {
+                        self.enter_alt_screen(true);
+                    } else {
+                        self.exit_alt_screen(true);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn execute_sgr(&mut self, cleaned: &str) {
+        if cleaned.is_empty() {
+            self.reset_sgr();
+            return;
+        }
+        let parts: Vec<u16> = cleaned
+            .split([';', ':'])
+            .map(|p| p.parse::<u16>().unwrap_or(0))
+            .collect();
+        let mut i = 0;
+        while i < parts.len() {
+            match parts[i] {
+                0 => self.reset_sgr(),
+                1 => self.bold = true,
+                2 => self.dim = true,
+                4 => self.underline = true,
+                7 => self.inverse = true,
+                22 => {
+                    self.bold = false;
+                    self.dim = false;
+                }
+                24 => self.underline = false,
+                27 => self.inverse = false,
+                30..=37 => self.fg_color = ansi_standard_color(parts[i] - 30, self.bold),
+                38 => {
+                    if let Some((color, consumed)) = parse_extended_color(&parts[i + 1..]) {
+                        self.fg_color = color;
+                        i += consumed;
+                    }
+                }
+                39 => self.fg_color = TERMINAL_FG,
+                40..=47 => self.bg_color = ansi_standard_color(parts[i] - 40, false),
+                48 => {
+                    if let Some((color, consumed)) = parse_extended_color(&parts[i + 1..]) {
+                        self.bg_color = color;
+                        i += consumed;
+                    }
+                }
+                49 => self.bg_color = egui::Color32::TRANSPARENT,
+                90..=97 => self.fg_color = ansi_standard_color(parts[i] - 90, true),
+                100..=107 => self.bg_color = ansi_standard_color(parts[i] - 100, true),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn reset_sgr(&mut self) {
+        self.fg_color = TERMINAL_FG;
+        self.bg_color = egui::Color32::TRANSPARENT;
+        self.bold = false;
+        self.dim = false;
+        self.underline = false;
+        self.inverse = false;
+    }
+}
+
+fn parse_extended_color(rest: &[u16]) -> Option<(egui::Color32, usize)> {
+    match rest.first().copied() {
+        Some(5) => {
+            let idx = *rest.get(1)? as u8;
+            Some((xterm_256_color(idx), 2))
+        }
+        Some(2) => {
+            // Handle both `38;2;R;G;B` and `38:2::R:G:B`
+            if rest.len() >= 5 && rest[1] == 0 {
+                let r = rest[2].min(255) as u8;
+                let g = rest[3].min(255) as u8;
+                let b = rest[4].min(255) as u8;
+                Some((egui::Color32::from_rgb(r, g, b), 5))
+            } else if rest.len() >= 4 {
+                let r = rest[1].min(255) as u8;
+                let g = rest[2].min(255) as u8;
+                let b = rest[3].min(255) as u8;
+                Some((egui::Color32::from_rgb(r, g, b), 4))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn dim_color(c: egui::Color32) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        (c.r() as u16 * 2 / 3) as u8,
+        (c.g() as u16 * 2 / 3) as u8,
+        (c.b() as u16 * 2 / 3) as u8,
+        c.a(),
+    )
+}
+
+fn map_dec_special_graphics(ch: char) -> char {
+    match ch {
+        'j' => '┘',
+        'k' => '┐',
+        'l' => '┌',
+        'm' => '└',
+        'n' => '┼',
+        'q' => '─',
+        't' => '├',
+        'u' => '┤',
+        'v' => '┴',
+        'w' => '┬',
+        'x' => '│',
+        'a' => '▒',
+        '`' => '◆',
+        '~' => '·',
+        _ => ch,
+    }
+}
+
+fn xterm_256_color(idx: u8) -> egui::Color32 {
+    match idx {
+        0..=7 => ansi_standard_color(idx as u16, false),
+        8..=15 => ansi_standard_color((idx - 8) as u16, true),
+        16..=231 => {
+            let n = idx - 16;
+            let r_idx = n / 36;
+            let g_idx = (n / 6) % 6;
+            let b_idx = n % 6;
+            let lut = [0u8, 95, 135, 175, 215, 255];
+            egui::Color32::from_rgb(lut[r_idx as usize], lut[g_idx as usize], lut[b_idx as usize])
+        }
+        232..=255 => {
+            let gray = 8 + (idx - 232) * 10;
+            egui::Color32::from_rgb(gray, gray, gray)
         }
     }
 }
@@ -698,18 +1578,25 @@ fn ansi_standard_color(idx: u16, bright: bool) -> egui::Color32 {
     }
 }
 
-fn cells_to_spans(cells: &[(char, egui::Color32)]) -> Vec<TerminalSpan> {
+fn cells_to_spans(cells: &[TermCell]) -> Vec<TerminalSpan> {
     let mut spans: Vec<TerminalSpan> = Vec::new();
-    for &(ch, fg) in cells {
+    for &cell in cells {
+        let (fg, bg) = cell.effective_colors();
+        let underline = cell.underline;
         if let Some(last) = spans.last_mut() {
-            if last.fg == fg {
-                last.text.push(ch);
+            if last.fg == fg && last.bg == bg && last.underline == underline {
+                last.text.push(cell.ch);
                 continue;
             }
         }
         let mut text = String::new();
-        text.push(ch);
-        spans.push(TerminalSpan { text, fg });
+        text.push(cell.ch);
+        spans.push(TerminalSpan {
+            text,
+            fg,
+            bg,
+            underline,
+        });
     }
     spans
 }
@@ -782,10 +1669,21 @@ pub fn split_paste_chunks(text: &str, line_ending: LineEnding) -> Vec<Vec<u8>> {
 }
 
 /// Encode an `egui::Event` into serial wire bytes (minicom / PuTTY direct-typing behavior).
+#[cfg(test)]
 pub fn encode_terminal_event(
     event: &egui::Event,
     current_modifiers: egui::Modifiers,
     line_ending: LineEnding,
+) -> TerminalInputAction {
+    encode_terminal_event_with_mode(event, current_modifiers, line_ending, false)
+}
+
+/// Encode an `egui::Event` into serial wire bytes, respecting DECCKM (`application_cursor_keys`).
+pub fn encode_terminal_event_with_mode(
+    event: &egui::Event,
+    current_modifiers: egui::Modifiers,
+    line_ending: LineEnding,
+    application_cursor_keys: bool,
 ) -> TerminalInputAction {
     match event {
         // `egui-winit` intercepts Ctrl+C as `Event::Copy` and Ctrl+X as `Event::Cut`.
@@ -847,12 +1745,12 @@ pub fn encode_terminal_event(
                 egui::Key::Backspace => Some(&[0x7F]),
                 egui::Key::Tab => Some(b"\t"),
                 egui::Key::Escape => Some(&[0x1B]),
-                egui::Key::ArrowUp => Some(b"\x1b[A"),
-                egui::Key::ArrowDown => Some(b"\x1b[B"),
-                egui::Key::ArrowRight => Some(b"\x1b[C"),
-                egui::Key::ArrowLeft => Some(b"\x1b[D"),
-                egui::Key::Home => Some(b"\x1b[H"),
-                egui::Key::End => Some(b"\x1b[F"),
+                egui::Key::ArrowUp => Some(if application_cursor_keys { b"\x1bOA" } else { b"\x1b[A" }),
+                egui::Key::ArrowDown => Some(if application_cursor_keys { b"\x1bOB" } else { b"\x1b[B" }),
+                egui::Key::ArrowRight => Some(if application_cursor_keys { b"\x1bOC" } else { b"\x1b[C" }),
+                egui::Key::ArrowLeft => Some(if application_cursor_keys { b"\x1bOD" } else { b"\x1b[D" }),
+                egui::Key::Home => Some(if application_cursor_keys { b"\x1bOH" } else { b"\x1b[H" }),
+                egui::Key::End => Some(if application_cursor_keys { b"\x1bOF" } else { b"\x1b[F" }),
                 egui::Key::Delete => Some(b"\x1b[3~"),
                 egui::Key::PageUp => Some(b"\x1b[5~"),
                 egui::Key::PageDown => Some(b"\x1b[6~"),
@@ -925,7 +1823,7 @@ mod tests {
         let mut term = TerminalBuffer::new();
         term.push_bytes(b"line1\r\nloading 10%\rloading 99%\r\n");
         assert_eq!(term.plain_text(), "line1\nloading 99%\n");
-        assert_eq!(term.lines.len(), 2);
+        assert_eq!(term.line_count(), 3);
     }
 
     #[test]
@@ -940,15 +1838,16 @@ mod tests {
         let mut term = TerminalBuffer::new();
         term.push_bytes(b"\x1b]0;shell-title\x07\x1b[32mOK\x1b[0m\r\n");
         assert_eq!(term.plain_text(), "OK\n");
-        assert_eq!(term.lines[0][0].fg, ansi_standard_color(2, false));
+        assert_eq!(term.primary.cells[0][0].fg, ansi_standard_color(2, false));
 
         // Erase to end of line
         term.push_bytes(b"abcdef\x1b[3D\x1b[K");
         assert_eq!(term.plain_text(), "OK\nabc");
 
-        // Clear display
-        term.push_bytes(b"\x1b[2Jprompt> ");
-        assert_eq!(term.plain_text(), "prompt> ");
+        // Clear display + home (standard `clear` sequence)
+        term.push_bytes(b"\x1b[H\x1b[2J\x1b[3Jprompt> ");
+        assert_eq!(term.plain_text(), "prompt>");
+        assert_eq!(term.cursor_col(), 8);
     }
 
     #[test]
@@ -959,7 +1858,8 @@ mod tests {
         }
         assert_eq!(term.lines.len(), MAX_TERMINAL_LINES);
         let first_line: String = term.lines[0].iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(first_line, "row-50");
+        // 23 lines remain on the 24-row primary screen, so 50 - 23 = 27 were evicted.
+        assert_eq!(first_line, "row-27");
     }
 
     #[test]
@@ -1000,9 +1900,10 @@ mod tests {
 
         // Selection shifts cleanly when scrollback evicts oldest line
         let mut bounded = TerminalBuffer::new();
-        for i in 0..MAX_TERMINAL_LINES {
+        for i in 0..(MAX_TERMINAL_LINES + DEFAULT_TERM_ROWS - 1) {
             bounded.push_bytes(format!("L{i}\r\n").as_bytes());
         }
+        assert_eq!(bounded.lines.len(), MAX_TERMINAL_LINES);
         bounded.set_selection(TermPos { row: 5, col: 0 }, TermPos { row: 5, col: 2 });
         bounded.push_bytes(b"overflow\r\n");
         assert_eq!(bounded.selected_text().as_deref(), Some("L5"));
@@ -1218,5 +2119,99 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].len(), MAX_PASTE_CHUNK_BYTES);
         assert_eq!(chunks[1].len(), 40);
+    }
+
+    #[test]
+    fn alt_screen_preserves_primary_screen_and_cursor_for_vi_and_nano() {
+        let mut term = TerminalBuffer::new();
+        term.resize(10, 40);
+        term.push_bytes(b"$ vi test.txt\r\n");
+        let saved_row = term.cursor_row();
+        let saved_col = term.cursor_col();
+
+        // Enter alternate screen (vi/nano startup)
+        term.push_bytes(b"\x1b[?1049h\x1b[H\x1b[2J");
+        assert_eq!(term.line_count(), 10);
+        term.push_bytes(b"\x1b[1;1Hline A\x1b[2;1H~\x1b[10;1H-- INSERT --");
+        assert!(term.plain_text().contains("line A"));
+        assert!(term.plain_text().contains("-- INSERT --"));
+
+        // Exit alternate screen (vi/nano quit)
+        term.push_bytes(b"\x1b[?1049l");
+        assert_eq!(term.cursor_row(), saved_row);
+        assert_eq!(term.cursor_col(), saved_col);
+        assert_eq!(term.plain_text(), "$ vi test.txt\n");
+    }
+
+    #[test]
+    fn scroll_region_reverse_index_and_line_edit_work_correctly() {
+        let mut term = TerminalBuffer::new();
+        term.resize(6, 20);
+        // Header on row 1, footer on row 6, scroll region rows 2..=5
+        term.push_bytes(b"\x1b[?1049h\x1b[1;1HHEADER\x1b[6;1HFOOTER\x1b[2;5r");
+        term.push_bytes(b"\x1b[2;1Hr2\x1b[3;1Hr3\x1b[4;1Hr4\x1b[5;1Hr5");
+        // Scroll down inside region via Reverse Index at top margin (row 2)
+        term.push_bytes(b"\x1b[2;1H\x1bMtop_new");
+        let text = term.plain_text();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "HEADER");
+        assert_eq!(lines[1], "top_new");
+        assert_eq!(lines[2], "r2");
+        assert_eq!(lines[5], "FOOTER");
+
+        // Insert/delete chars on row 2
+        term.push_bytes(b"\x1b[2;1H\x1b[2@XX\x1b[2;4H\x1b[1P");
+        assert_eq!(term.row_chars(1).into_iter().collect::<String>(), "XXtp_new");
+    }
+
+    #[test]
+    fn pending_wrap_at_bottom_right_does_not_scroll_screen() {
+        let mut term = TerminalBuffer::new();
+        term.resize(5, 20);
+        term.push_bytes(b"\x1b[?1049h\x1b[1;1HTOP\x1b[5;1H");
+        // Write exact 20 chars on bottom row (row 5)
+        term.push_bytes(b"12345678901234567890");
+        let text = term.plain_text();
+        let rows: Vec<&str> = text.lines().collect();
+        assert_eq!(rows[0], "TOP");
+        assert_eq!(rows[4], "12345678901234567890");
+    }
+
+    #[test]
+    fn sgr_inverse_256color_dec_graphics_dsr_and_decckm() {
+        let mut term = TerminalBuffer::new();
+        term.resize(10, 40);
+        // Reverse video + 256-color + box drawing
+        term.push_bytes(b"\x1b[7mSTATUS\x1b[27m \x1b[38;5;196mRED\x1b[0m \x1b(0lq\x1b(B");
+        assert_eq!(term.plain_text(), "STATUS RED ┌─");
+        assert!(term.primary.cells[0][0].inverse);
+        assert_eq!(term.primary.cells[0][0].effective_colors().1, TERMINAL_FG);
+
+        // DSR cursor position query -> \x1b[row;colR
+        term.push_bytes(b"\x1b[4;12H\x1b[6n");
+        let resps = term.drain_responses();
+        assert_eq!(resps, vec![b"\x1b[4;12R".to_vec()]);
+
+        // DECCKM toggles arrow key encoding
+        term.push_bytes(b"\x1b[?1h");
+        assert!(term.application_cursor_keys());
+        let up_ev = egui::Event::Key {
+            key: egui::Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(
+            encode_terminal_event_with_mode(
+                &up_ev,
+                egui::Modifiers::NONE,
+                LineEnding::Cr,
+                term.application_cursor_keys(),
+            ),
+            TerminalInputAction::SendBytes(b"\x1bOA".to_vec())
+        );
+        term.push_bytes(b"\x1b[?1l");
+        assert!(!term.application_cursor_keys());
     }
 }
