@@ -6,7 +6,10 @@ use crate::config::{
     FramingChoice, LineEndingChoice, RailTab, SavedVirtualPort, SessionProfile,
     DEFAULT_TERMINAL_FONT_SIZE,
 };
-use crate::session::{ConnectionSession, DisplayFormat, GuiLogEntry, VirtualPortRuntime};
+use crate::session::{
+    ConnectionSession, DisplayFormat, GuiLogEntry, VirtualPortRuntime, CLIENT_ID_GUI_SEND_BAR,
+    CLIENT_ID_GUI_TERMINAL,
+};
 use crate::terminal::{split_paste_chunks, LineEnding, TermPos};
 use crate::toast::ToastManager;
 use crate::ui;
@@ -66,11 +69,157 @@ impl From<LineEnding> for LineEndingChoice {
     }
 }
 
+/// Input encoding mode for the bottom Send panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SendMode {
+    #[default]
+    Text,
+    Escaped,
+    Hex,
+}
+
+/// Per-send line ending appended to the encoded payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SendLineEnding {
+    None,
+    Lf,
+    Cr,
+    #[default]
+    CrLf,
+}
+
+impl SendLineEnding {
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            SendLineEnding::None => b"",
+            SendLineEnding::Lf => b"\n",
+            SendLineEnding::Cr => b"\r",
+            SendLineEnding::CrLf => b"\r\n",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SendLineEnding::None => "None",
+            SendLineEnding::Lf => "LF",
+            SendLineEnding::Cr => "CR",
+            SendLineEnding::CrLf => "CRLF",
+        }
+    }
+}
+
+/// Parse a flexible hex byte string (supports spaces, commas, colons, semicolons, hyphens, `0x` prefix).
+pub fn parse_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let mut digits = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() || matches!(ch, ',' | ':' | ';' | '-') {
+            i += 1;
+            continue;
+        }
+        if ch == '0' && i + 1 < chars.len() && matches!(chars[i + 1], 'x' | 'X') {
+            i += 2;
+            continue;
+        }
+        if ch.is_ascii_hexdigit() {
+            digits.push(ch);
+            i += 1;
+        } else {
+            return Err(format!("Invalid hex character '{ch}'"));
+        }
+    }
+    if digits.len() % 2 != 0 {
+        return Err("Odd number of hex digits (each byte needs 2 hex chars)".to_string());
+    }
+    let mut out = Vec::with_capacity(digits.len() / 2);
+    let raw = digits.as_bytes();
+    for pair in raw.chunks_exact(2) {
+        let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
+        let byte = u8::from_str_radix(s, 16).map_err(|e| e.to_string())?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// Parse a UTF-8 string with C-style escapes (`\r`, `\n`, `\t`, `\0`, `\a`, `\b`, `\e`, `\\`, `\xHH`).
+pub fn parse_escaped_string(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('r') => out.push(b'\r'),
+            Some('n') => out.push(b'\n'),
+            Some('t') => out.push(b'\t'),
+            Some('0') => out.push(0x00),
+            Some('a') => out.push(0x07),
+            Some('b') => out.push(0x08),
+            Some('e') => out.push(0x1B),
+            Some('\\') => out.push(b'\\'),
+            Some('x') | Some('X') => {
+                let h1 = chars
+                    .next()
+                    .ok_or_else(|| "Incomplete \\xHH escape sequence".to_string())?;
+                let h2 = chars
+                    .next()
+                    .ok_or_else(|| "Incomplete \\xHH escape sequence".to_string())?;
+                if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+                    return Err(format!("Invalid hex escape '\\x{h1}{h2}'"));
+                }
+                let s = format!("{h1}{h2}");
+                let byte = u8::from_str_radix(&s, 16).map_err(|e| e.to_string())?;
+                out.push(byte);
+            }
+            Some(other) => return Err(format!("Unsupported escape '\\{other}'")),
+            None => return Err("Trailing backslash '\\' in escaped string".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+/// Encode send input according to `mode`, then append `ending`.
+pub fn encode_send_payload(
+    input: &str,
+    mode: SendMode,
+    ending: SendLineEnding,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = match mode {
+        SendMode::Text => input.as_bytes().to_vec(),
+        SendMode::Escaped => parse_escaped_string(input)?,
+        SendMode::Hex => parse_hex_bytes(input)?,
+    };
+    bytes.extend_from_slice(ending.bytes());
+    Ok(bytes)
+}
+
+/// Format bytes as uppercase space-separated hex preview, truncated to `max_bytes`.
+pub fn format_hex_preview(bytes: &[u8], max_bytes: usize) -> String {
+    let shown = bytes.len().min(max_bytes);
+    let mut out = String::with_capacity(shown * 3 + 16);
+    for (i, &b) in bytes[..shown].iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{b:02X}"));
+    }
+    if bytes.len() > max_bytes {
+        out.push_str(&format!(" ... (+{} more)", bytes.len() - max_bytes));
+    }
+    out
+}
+
 /// Transport kind selector inside the Virtual Port Editor dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VportTransportKind {
     Pty,
     Tcp,
+    Rfc2217,
     UnixSocket,
 }
 
@@ -149,6 +298,13 @@ pub struct SerialBrokerApp {
 
     /// Send bar input state.
     pub send_input: String,
+    pub send_mode: SendMode,
+    pub send_line_ending: SendLineEnding,
+    pub last_text_line_ending: SendLineEnding,
+    pub send_repeat_enabled: bool,
+    pub send_repeat_ms: u64,
+    pub next_repeat_at: Instant,
+    control_request_counter: u64,
 
     /// Packet Log display state.
     pub display_format: DisplayFormat,
@@ -197,6 +353,13 @@ impl SerialBrokerApp {
             paste_queue: VecDeque::new(),
             next_paste_at: Instant::now(),
             send_input: String::new(),
+            send_mode: SendMode::Text,
+            send_line_ending: SendLineEnding::CrLf,
+            last_text_line_ending: SendLineEnding::CrLf,
+            send_repeat_enabled: false,
+            send_repeat_ms: 1000,
+            next_repeat_at: Instant::now(),
+            control_request_counter: 1,
             display_format: DisplayFormat::Raw,
             filter_text: String::new(),
             toasts: ToastManager::new(),
@@ -587,7 +750,9 @@ impl SerialBrokerApp {
             .virtual_ports
             .iter()
             .filter_map(|v| match v.kind {
-                VirtualPortKind::TcpLoopback { port } => Some(port),
+                VirtualPortKind::TcpLoopback { port } | VirtualPortKind::Rfc2217 { port } => {
+                    Some(port)
+                }
                 _ => None,
             })
             .collect();
@@ -599,10 +764,145 @@ impl SerialBrokerApp {
         8080
     }
 
-    /// Send raw bytes through the active connection.
+    /// Send raw bytes through the active connection (interactive terminal).
     pub fn send_raw_bytes(&mut self, bytes: &[u8]) -> Result<usize, BrokerError> {
         let local_echo = self.current_profile().local_echo;
         self.session.send_raw_bytes(bytes, local_echo)
+    }
+
+    /// Encode and send `self.send_input` using the active `send_mode` and `send_line_ending`.
+    pub fn send_current_input(&mut self, clear_after: bool) {
+        if self.send_input.is_empty() {
+            return;
+        }
+        let raw_input = self.send_input.clone();
+        match encode_send_payload(&raw_input, self.send_mode, self.send_line_ending) {
+            Ok(bytes) => {
+                if bytes.is_empty() {
+                    return;
+                }
+                let local_echo = self.current_profile().local_echo && self.send_mode != SendMode::Hex;
+                match self
+                    .session
+                    .send_raw_bytes_as(CLIENT_ID_GUI_SEND_BAR, &bytes, local_echo)
+                {
+                    Ok(_) => {
+                        self.config.push_send_history(raw_input);
+                        self.mark_config_dirty();
+                        if clear_after {
+                            self.send_input.clear();
+                        }
+                    }
+                    Err(e) => {
+                        self.toasts.warn(format!("Send failed: {e}"));
+                    }
+                }
+            }
+            Err(err) => {
+                self.toasts.warn(format!("Invalid send payload: {err}"));
+            }
+        }
+    }
+
+    /// Pump periodic auto-repeat send timer when enabled.
+    fn pump_repeat_send(&mut self) {
+        if !self.send_repeat_enabled {
+            return;
+        }
+        if !self.session.is_connected() {
+            self.send_repeat_enabled = false;
+            self.toasts.info("Auto Repeat stopped (disconnected)");
+            return;
+        }
+        let now = Instant::now();
+        if now < self.next_repeat_at {
+            return;
+        }
+        if self.send_input.is_empty() {
+            self.send_repeat_enabled = false;
+            self.toasts.warn("Auto Repeat stopped (empty payload)");
+            return;
+        }
+        match encode_send_payload(&self.send_input, self.send_mode, self.send_line_ending) {
+            Ok(bytes) if !bytes.is_empty() => {
+                let local_echo = self.current_profile().local_echo && self.send_mode != SendMode::Hex;
+                if let Err(e) =
+                    self.session
+                        .send_raw_bytes_as(CLIENT_ID_GUI_SEND_BAR, &bytes, local_echo)
+                {
+                    self.send_repeat_enabled = false;
+                    self.toasts.warn(format!("Auto Repeat stopped: {e}"));
+                    return;
+                }
+            }
+            Ok(_) => {
+                self.send_repeat_enabled = false;
+                return;
+            }
+            Err(err) => {
+                self.send_repeat_enabled = false;
+                self.toasts.warn(format!("Auto Repeat stopped: {err}"));
+                return;
+            }
+        }
+        let interval = Duration::from_millis(self.send_repeat_ms.max(10));
+        self.next_repeat_at = now + interval;
+    }
+
+    /// Update baud rate on the active profile and apply live to the engine if connected.
+    pub fn apply_baud_rate(&mut self, baud_rate: u32) {
+        let clamped = baud_rate.max(1);
+        self.current_profile_mut().baud_rate = clamped;
+        self.mark_config_dirty();
+        if let Some(ref handle) = self.session.handle {
+            let req_id = self.control_request_counter;
+            self.control_request_counter = self.control_request_counter.wrapping_add(1);
+            if let Err(e) = handle.try_send_command(BrokerCommand::SetBaudRate {
+                client_id: CLIENT_ID_GUI_TERMINAL,
+                request_id: req_id,
+                baud_rate: clamped,
+            }) {
+                self.toasts.error(format!("Set baud rate failed: {e}"));
+            }
+        }
+    }
+
+    /// Update hardware DTR/RTS control lines live on the active connection.
+    pub fn apply_control_lines(&mut self, dtr: Option<bool>, rts: Option<bool>) {
+        if let Some(ref handle) = self.session.handle {
+            let req_id = self.control_request_counter;
+            self.control_request_counter = self.control_request_counter.wrapping_add(1);
+            if let Err(e) = handle.try_send_command(BrokerCommand::SetControlLines {
+                client_id: CLIENT_ID_GUI_TERMINAL,
+                request_id: req_id,
+                dtr,
+                rts,
+            }) {
+                self.toasts.error(format!("Set DTR/RTS failed: {e}"));
+            }
+        } else {
+            self.toasts.warn("Connect to a serial port first");
+        }
+    }
+
+    /// Purge hardware RX and/or TX serial buffers live on the active connection.
+    pub fn purge_serial_buffers(&mut self, rx: bool, tx: bool) {
+        if let Some(ref handle) = self.session.handle {
+            let req_id = self.control_request_counter;
+            self.control_request_counter = self.control_request_counter.wrapping_add(1);
+            if let Err(e) = handle.try_send_command(BrokerCommand::Purge {
+                client_id: CLIENT_ID_GUI_TERMINAL,
+                request_id: req_id,
+                rx,
+                tx,
+            }) {
+                self.toasts.error(format!("Purge failed: {e}"));
+            } else {
+                self.toasts.info("Purged serial hardware buffers");
+            }
+        } else {
+            self.toasts.warn("Connect to a serial port first");
+        }
     }
 
     /// Update framing mode live on the active engine if connected.
@@ -730,6 +1030,16 @@ impl SerialBrokerApp {
             GuiCommand::DeactivateAllVports => self.deactivate_all_vports(),
             GuiCommand::ClearTerminal => {
                 self.session.terminal.clear();
+            }
+            GuiCommand::ToggleLineWrap => {
+                self.config.ui.terminal_wrap = !self.config.ui.terminal_wrap;
+                self.mark_config_dirty();
+                let state = if self.config.ui.terminal_wrap {
+                    "ON (soft wrap)"
+                } else {
+                    "OFF (horizontal scroll)"
+                };
+                self.toasts.info(format!("Terminal Line Wrap: {state}"));
             }
             GuiCommand::ZoomIn => {
                 self.config.ui.terminal_font_size =
@@ -909,6 +1219,8 @@ impl SerialBrokerApp {
                 triggered = Some(GuiCommand::ZoomOut);
             } else if ctrl && !shift && i.key_pressed(egui::Key::Num0) {
                 triggered = Some(GuiCommand::ResetZoom);
+            } else if i.modifiers.alt && !ctrl && !shift && i.key_pressed(egui::Key::Z) {
+                triggered = Some(GuiCommand::ToggleLineWrap);
             } else if i.key_pressed(egui::Key::F11) {
                 triggered = Some(GuiCommand::ToggleFocusMode);
             }
@@ -1005,10 +1317,16 @@ impl eframe::App for SerialBrokerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.paste_queue.is_empty() {
             ctx.request_repaint_after(PASTE_LINE_DELAY);
+        } else if self.send_repeat_enabled {
+            let now = Instant::now();
+            let remain = self.next_repeat_at.saturating_duration_since(now);
+            let wait = remain.min(frame_interval(self.config.ui.target_fps));
+            ctx.request_repaint_after(wait);
         } else {
             ctx.request_repaint_after(frame_interval(self.config.ui.target_fps));
         }
         self.pump_paste_queue();
+        self.pump_repeat_send();
         self.poll_hotplug_ports();
 
         if let Some(ref handle) = self.session.handle {
@@ -1035,13 +1353,89 @@ impl eframe::App for SerialBrokerApp {
                         payload: Some(payload),
                     });
                 }
+                BrokerEvent::TxData {
+                    client_id, payload, ..
+                } => {
+                    if !broker_core::transport::rfc2217::is_rfc2217_client_id(client_id) {
+                        let sender = match client_id {
+                            CLIENT_ID_GUI_TERMINAL => "GUI".to_string(),
+                            CLIENT_ID_GUI_SEND_BAR => "Send".to_string(),
+                            id if id >= 100_000 => format!("PTY #{id}"),
+                            id => format!("Client #{id}"),
+                        };
+                        self.session.push_log(GuiLogEntry {
+                            seq: 0,
+                            text: format!("[TX: {sender}]"),
+                            payload: Some(payload.clone()),
+                        });
+                        // Never inject [TX:...] into alternate-screen TUIs (vi/nano) or for
+                        // direct interactive terminal keystrokes/VT100 responses.
+                        let show_in_term = self.config.ui.show_tx_in_terminal
+                            && !self.session.terminal.in_alt_screen()
+                            && client_id != CLIENT_ID_GUI_TERMINAL
+                            && !(client_id == CLIENT_ID_GUI_SEND_BAR
+                                && self.current_profile().local_echo);
+                        if show_in_term {
+                            let color = if client_id == CLIENT_ID_GUI_SEND_BAR {
+                                "36"
+                            } else {
+                                "33"
+                            };
+                            let is_binary = payload
+                                .iter()
+                                .any(|&b| b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t'))
+                                || std::str::from_utf8(&payload).is_err();
+                            let mut line = Vec::with_capacity(payload.len() * 3 + 32);
+                            line.extend_from_slice(
+                                format!("\r\n\x1b[{color}m[TX:{sender}]\x1b[0m ").as_bytes(),
+                            );
+                            if is_binary {
+                                let hex = format_hex_preview(&payload, 128);
+                                line.extend_from_slice(hex.as_bytes());
+                                line.extend_from_slice(b"\r\n");
+                            } else {
+                                line.extend_from_slice(&payload);
+                                if !payload.ends_with(b"\n") {
+                                    line.extend_from_slice(b"\r\n");
+                                }
+                            }
+                            self.session.terminal.push_bytes(&line);
+                        }
+                    }
+                }
                 BrokerEvent::TxAck {
                     client_id,
                     bytes_written,
                 } => {
+                    if broker_core::transport::rfc2217::is_rfc2217_client_id(client_id) {
+                        self.session.push_log(GuiLogEntry {
+                            seq: 0,
+                            text: format!("[RFC2217 #{client_id}] TX ACK: {bytes_written} bytes"),
+                            payload: None,
+                        });
+                    }
+                }
+                BrokerEvent::ControlAck {
+                    client_id,
+                    baud_rate,
+                    dtr,
+                    rts,
+                    ok,
+                    ..
+                } => {
+                    if baud_rate > 0 {
+                        self.session.live_baud_rate = Some(baud_rate);
+                    }
+                    self.session.current_dtr = dtr;
+                    self.session.current_rts = rts;
+                    if client_id == CLIENT_ID_GUI_TERMINAL && !ok {
+                        self.toasts.warn("Serial control command failed");
+                    }
                     self.session.push_log(GuiLogEntry {
                         seq: 0,
-                        text: format!("[{client_id}] TX ACK: {bytes_written} bytes"),
+                        text: format!(
+                            "[Client #{client_id}] CTRL baud={baud_rate} dtr={dtr:?} rts={rts:?} ok={ok}"
+                        ),
                         payload: None,
                     });
                 }
@@ -1102,6 +1496,11 @@ pub fn vport_kind_summary(kind: &VirtualPortKind) -> (&'static str, String, Stri
             format!("127.0.0.1:{port}"),
             format!("nc 127.0.0.1 {port}"),
         ),
+        VirtualPortKind::Rfc2217 { port } => (
+            "RFC2217",
+            format!("rfc2217://127.0.0.1:{port}"),
+            format!("idf.py -p rfc2217://127.0.0.1:{port} flash"),
+        ),
         VirtualPortKind::UnixSocket { path } => {
             ("SOCK", path.clone(), format!("socat - UNIX-CONNECT:{path}"))
         }
@@ -1116,6 +1515,7 @@ pub fn vport_kind_summary(kind: &VirtualPortKind) -> (&'static str, String, Stri
 /// Standard baud rate presets.
 pub const BAUD_PRESETS: &[u32] = &[
     9_600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600, 1_500_000, 3_000_000,
+    4_000_000, 6_000_000, 8_000_000, 12_000_000,
 ];
 
 /// Data bits options.
@@ -1142,3 +1542,54 @@ pub const FLOW_CONTROL_OPTIONS: &[(FlowControl, &str)] = &[
     (FlowControl::Software, "XON/XOFF"),
     (FlowControl::Hardware, "RTS/CTS"),
 ];
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_accepts_flexible_separators_and_prefixes() {
+        assert_eq!(
+            parse_hex_bytes("01 03 00 00 00 02 C4 0B").unwrap(),
+            vec![0x01, 0x03, 0x00, 0x00, 0x00, 0x02, 0xC4, 0x0B]
+        );
+        assert_eq!(
+            parse_hex_bytes("0x01, 0x0A:0b-ff;00").unwrap(),
+            vec![0x01, 0x0A, 0x0B, 0xFF, 0x00]
+        );
+        assert_eq!(parse_hex_bytes("01020304").unwrap(), vec![1, 2, 3, 4]);
+        assert!(parse_hex_bytes("01 2").is_err());
+        assert!(parse_hex_bytes("01 GG").is_err());
+    }
+
+    #[test]
+    fn parse_escaped_handles_standard_and_hex_escapes() {
+        assert_eq!(
+            parse_escaped_string(r"AT\r\n\t\0\a\b\e\\\x02\xFF").unwrap(),
+            b"AT\r\n\t\0\x07\x08\x1B\\\x02\xFF".to_vec()
+        );
+        assert!(parse_escaped_string(r"\x0").is_err());
+        assert!(parse_escaped_string(r"\q").is_err());
+        assert!(parse_escaped_string(r"abc\").is_err());
+    }
+
+    #[test]
+    fn encode_send_and_hex_preview() {
+        assert_eq!(
+            encode_send_payload("AT", SendMode::Text, SendLineEnding::CrLf).unwrap(),
+            b"AT\r\n".to_vec()
+        );
+        assert_eq!(
+            encode_send_payload("AA 55", SendMode::Hex, SendLineEnding::None).unwrap(),
+            vec![0xAA, 0x55]
+        );
+        assert_eq!(
+            format_hex_preview(&[0x41, 0x54, 0x0D, 0x0A], 16),
+            "41 54 0D 0A"
+        );
+        assert_eq!(
+            format_hex_preview(&[1, 2, 3, 4, 5], 3),
+            "01 02 03 ... (+2 more)"
+        );
+    }
+}

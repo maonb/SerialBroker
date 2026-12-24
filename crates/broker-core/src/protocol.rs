@@ -171,6 +171,7 @@ pub enum VirtualPortKind {
     UnixPty { symlink_path: Option<String> },
     UnixSocket { path: String },
     TcpLoopback { port: u16 },
+    Rfc2217 { port: u16 },
     NamedPipe { name: String },
 }
 
@@ -207,9 +208,31 @@ pub struct BrokerStats {
 pub enum BrokerCommand {
     Connect(PortConfig),
     Disconnect,
-    Write { client_id: ClientId, payload: Bytes },
+    Write {
+        client_id: ClientId,
+        payload: Bytes,
+    },
+    SetBaudRate {
+        client_id: ClientId,
+        request_id: u64,
+        baud_rate: u32,
+    },
+    SetControlLines {
+        client_id: ClientId,
+        request_id: u64,
+        dtr: Option<bool>,
+        rts: Option<bool>,
+    },
+    Purge {
+        client_id: ClientId,
+        request_id: u64,
+        rx: bool,
+        tx: bool,
+    },
     AddVirtualPort(VirtualPortSpec),
-    RemoveVirtualPort { id: VirtualPortId },
+    RemoveVirtualPort {
+        id: VirtualPortId,
+    },
     SetFraming(FramingMode),
     QueryStatus,
     Shutdown,
@@ -224,9 +247,22 @@ pub enum BrokerEvent {
         timestamp_us: u64,
         payload: Bytes,
     },
+    TxData {
+        client_id: ClientId,
+        timestamp_us: u64,
+        payload: Bytes,
+    },
     TxAck {
         client_id: ClientId,
         bytes_written: usize,
+    },
+    ControlAck {
+        client_id: ClientId,
+        request_id: u64,
+        baud_rate: u32,
+        dtr: Option<bool>,
+        rts: Option<bool>,
+        ok: bool,
     },
     VirtualPortAdded {
         id: VirtualPortId,

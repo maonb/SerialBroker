@@ -1,7 +1,7 @@
 //! Mock serial transport for testing without real hardware.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -76,6 +76,9 @@ struct SharedState {
     bytes_processed: AtomicU64,
     fault: MockFault,
     allow_reconnect: AtomicBool,
+    baud_rate: AtomicU32,
+    dtr: AtomicBool,
+    rts: AtomicBool,
 }
 
 impl SharedState {
@@ -89,6 +92,9 @@ impl SharedState {
             bytes_processed: AtomicU64::new(0),
             fault: config.fault,
             allow_reconnect: AtomicBool::new(false),
+            baud_rate: AtomicU32::new(config.baud_rate),
+            dtr: AtomicBool::new(false),
+            rts: AtomicBool::new(false),
         }
     }
 
@@ -425,6 +431,39 @@ impl crate::transport::SerialTransport for MockSerialDriver {
 
         Ok(())
     }
+
+    async fn set_baud_rate(&mut self, baud_rate: u32) -> Result<(), BrokerError> {
+        if baud_rate == 0 {
+            return Err(BrokerError::InvalidConfig(
+                "baud_rate must be greater than 0".into(),
+            ));
+        }
+        self.config.baud_rate = baud_rate;
+        self.shared.baud_rate.store(baud_rate, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn set_dtr(&mut self, level: bool) -> Result<(), BrokerError> {
+        self.shared.dtr.store(level, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn set_rts(&mut self, level: bool) -> Result<(), BrokerError> {
+        self.shared.rts.store(level, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn purge(&mut self, rx: bool, _tx: bool) -> Result<(), BrokerError> {
+        if rx {
+            let mut buffer = self
+                .shared
+                .rx_buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            buffer.clear();
+        }
+        Ok(())
+    }
 }
 
 /// Handle for the peer side of a mock serial connection.
@@ -481,6 +520,21 @@ impl MockSerialHandle {
         } else {
             None
         }
+    }
+
+    /// Current simulated baud rate.
+    pub fn baud_rate(&self) -> u32 {
+        self.shared.baud_rate.load(Ordering::SeqCst)
+    }
+
+    /// Current simulated DTR line state.
+    pub fn dtr(&self) -> bool {
+        self.shared.dtr.load(Ordering::SeqCst)
+    }
+
+    /// Current simulated RTS line state.
+    pub fn rts(&self) -> bool {
+        self.shared.rts.load(Ordering::SeqCst)
     }
 
     /// Try to receive a TX chunk without blocking.

@@ -14,6 +14,7 @@ pub enum GuiCommand {
     ActivateAllVports,
     DeactivateAllVports,
     ClearTerminal,
+    ToggleLineWrap,
     ZoomIn,
     ZoomOut,
     ResetZoom,
@@ -98,6 +99,12 @@ pub const ALL_COMMANDS: &[CommandInfo] = &[
         cmd: GuiCommand::ClearTerminal,
         label: "Clear Terminal",
         shortcut: "Ctrl+Shift+K",
+        category: "Terminal",
+    },
+    CommandInfo {
+        cmd: GuiCommand::ToggleLineWrap,
+        label: "Toggle Line Wrap",
+        shortcut: "Alt+Z",
         category: "Terminal",
     },
     CommandInfo {

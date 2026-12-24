@@ -5,8 +5,9 @@ use std::io;
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_serial::{
-    DataBits as SerialDataBits, FlowControl as SerialFlowControl, Parity as SerialParity,
-    SerialPortBuilderExt, SerialStream, StopBits as SerialStopBits,
+    ClearBuffer, DataBits as SerialDataBits, FlowControl as SerialFlowControl,
+    Parity as SerialParity, SerialPort, SerialPortBuilderExt, SerialStream,
+    StopBits as SerialStopBits,
 };
 
 use crate::protocol::{BrokerError, DataBits, FlowControl, Parity, PortConfig, StopBits};
@@ -227,6 +228,62 @@ impl SerialTransport for TokioSerialTransport {
 
     async fn close(&mut self) -> Result<(), BrokerError> {
         self.stream = None;
+        Ok(())
+    }
+
+    async fn set_baud_rate(&mut self, baud_rate: u32) -> Result<(), BrokerError> {
+        if baud_rate == 0 {
+            return Err(BrokerError::InvalidConfig(
+                "baud_rate must be greater than 0".to_string(),
+            ));
+        }
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| BrokerError::Disconnected("no active stream".to_string()))?;
+        stream
+            .set_baud_rate(baud_rate)
+            .map_err(|e| BrokerError::Transport(format!("set_baud_rate({baud_rate}): {e}")))?;
+        self.config.baud_rate = baud_rate;
+        Ok(())
+    }
+
+    async fn set_dtr(&mut self, level: bool) -> Result<(), BrokerError> {
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| BrokerError::Disconnected("no active stream".to_string()))?;
+        stream
+            .write_data_terminal_ready(level)
+            .map_err(|e| BrokerError::Transport(format!("set_dtr({level}): {e}")))?;
+        Ok(())
+    }
+
+    async fn set_rts(&mut self, level: bool) -> Result<(), BrokerError> {
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| BrokerError::Disconnected("no active stream".to_string()))?;
+        stream
+            .write_request_to_send(level)
+            .map_err(|e| BrokerError::Transport(format!("set_rts({level}): {e}")))?;
+        Ok(())
+    }
+
+    async fn purge(&mut self, rx: bool, tx: bool) -> Result<(), BrokerError> {
+        let target = match (rx, tx) {
+            (true, true) => ClearBuffer::All,
+            (true, false) => ClearBuffer::Input,
+            (false, true) => ClearBuffer::Output,
+            (false, false) => return Ok(()),
+        };
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| BrokerError::Disconnected("no active stream".to_string()))?;
+        stream
+            .clear(target)
+            .map_err(|e| BrokerError::Transport(format!("purge(rx={rx}, tx={tx}): {e}")))?;
         Ok(())
     }
 }

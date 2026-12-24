@@ -121,13 +121,22 @@ fn render_session_editor(
                 ui.end_row();
 
                 ui.label("Baud Rate:");
-                egui::ComboBox::from_id_salt("sess_baud")
-                    .selected_text(format!("{}", draft.baud_rate))
-                    .show_ui(ui, |ui| {
-                        for &b in BAUD_PRESETS {
-                            ui.selectable_value(&mut draft.baud_rate, b, format!("{b}"));
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut draft.baud_rate)
+                            .range(1..=u32::MAX)
+                            .speed(1000.0)
+                            .suffix(" bps"),
+                    );
+                    egui::ComboBox::from_id_salt("sess_baud")
+                        .selected_text("Presets")
+                        .width(84.0)
+                        .show_ui(ui, |ui| {
+                            for &b in BAUD_PRESETS {
+                                ui.selectable_value(&mut draft.baud_rate, b, format!("{b}"));
+                            }
+                        });
+                });
                 ui.end_row();
 
                 ui.label("Data / Parity / Stop:");
@@ -292,6 +301,9 @@ fn render_session_editor(
             }
         }
         app.apply_framing(draft.framing);
+        if app.session.is_connected() && !action_save_and_connect {
+            app.apply_baud_rate(draft.baud_rate);
+        }
         app.toasts
             .success(format!("Saved session '{}'", draft.name));
         if action_save_and_connect {
@@ -342,6 +354,7 @@ fn render_vport_editor(
                         ui.radio_value(transport, VportTransportKind::Pty, "PTY (Serial)");
                     }
                     ui.radio_value(transport, VportTransportKind::Tcp, "TCP Loopback");
+                    ui.radio_value(transport, VportTransportKind::Rfc2217, "RFC2217 (ESP32 Flash)");
                     if cfg!(unix) {
                         ui.radio_value(transport, VportTransportKind::UnixSocket, "Unix Socket");
                     }
@@ -372,7 +385,7 @@ fn render_vport_editor(
                         ui.label("Socket Path:");
                         ui.text_edit_singleline(unix_path);
                     }
-                    VportTransportKind::Tcp => {
+                    VportTransportKind::Tcp | VportTransportKind::Rfc2217 => {
                         ui.label("TCP Port:");
                         ui.horizontal(|ui| {
                             ui.add(egui::DragValue::new(tcp_port).range(1024..=65535));
@@ -384,9 +397,9 @@ fn render_vport_editor(
                 }
                 ui.end_row();
 
-                // Live conflict warning for TCP / PTY
+                // Live conflict warning for TCP / RFC2217 / PTY
                 let conflict_msg: Option<String> = match transport {
-                    VportTransportKind::Tcp => {
+                    VportTransportKind::Tcp | VportTransportKind::Rfc2217 => {
                         let own_active = app.session.is_vport_active(&draft.id);
                         if !own_active
                             && std::net::TcpListener::bind(("127.0.0.1", *tcp_port)).is_err()
@@ -425,7 +438,7 @@ fn render_vport_editor(
                 ui.checkbox(&mut draft.auto_activate, "Auto-activate on connect ★");
                 ui.end_row();
 
-                if !matches!(transport, VportTransportKind::Pty) {
+                if !matches!(transport, VportTransportKind::Pty | VportTransportKind::Rfc2217) {
                     ui.label("Session Token (opt):");
                     ui.add(egui::TextEdit::singleline(token_input).password(true));
                     ui.end_row();
@@ -461,6 +474,7 @@ fn render_vport_editor(
                 path: unix_path.clone(),
             },
             VportTransportKind::Tcp => VirtualPortKind::TcpLoopback { port: *tcp_port },
+            VportTransportKind::Rfc2217 => VirtualPortKind::Rfc2217 { port: *tcp_port },
         };
         draft.token = if token_input.trim().is_empty() {
             None

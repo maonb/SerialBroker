@@ -99,6 +99,12 @@ pub struct UiPrefs {
     pub show_legacy_ports: bool,
     pub target_fps: u32,
     pub terminal_font_size: f32,
+    /// Soft-wrap long lines to fit the terminal viewport (OFF enables horizontal scroll).
+    pub terminal_wrap: bool,
+    /// Annotate Send-bar and external client TX payloads in the primary terminal view.
+    pub show_tx_in_terminal: bool,
+    /// Wrap long lines in the Packet Log tab (OFF enables horizontal scroll).
+    pub packet_log_wrap: bool,
     /// Session-only developer flag; NEVER persisted to `gui.json`.
     #[serde(skip)]
     pub mock_mode: bool,
@@ -118,6 +124,9 @@ impl Default for UiPrefs {
             show_legacy_ports: false,
             target_fps: 60,
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            terminal_wrap: true,
+            show_tx_in_terminal: false,
+            packet_log_wrap: true,
             mock_mode: false,
             auto_connect_last: false,
             confirm_on_exit: true,

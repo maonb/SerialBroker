@@ -25,6 +25,12 @@ static GUI_LOCK_COUNTER: AtomicU32 = AtomicU32::new(0);
 /// Maximum log entries to retain in the GUI packet log.
 pub const MAX_GUI_LOG_ENTRIES: usize = 1000;
 
+/// Client ID used for interactive terminal typing, paste, and VT100 query responses.
+pub const CLIENT_ID_GUI_TERMINAL: u64 = 0;
+
+/// Client ID used for payloads sent from the bottom Send bar and Auto-Repeat timer.
+pub const CLIENT_ID_GUI_SEND_BAR: u64 = 9_999;
+
 /// Display format for payload data in Packet Log view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayFormat {
@@ -77,6 +83,9 @@ pub enum VirtualPortRuntime {
 pub struct ConnectionSession {
     pub connection_state: ConnectionState,
     pub connected_since: Option<Instant>,
+    pub live_baud_rate: Option<u32>,
+    pub current_dtr: Option<bool>,
+    pub current_rts: Option<bool>,
     pub stats: BrokerStats,
     pub throughput: ThroughputTracker,
     pub terminal: TerminalBuffer,
@@ -101,6 +110,9 @@ impl ConnectionSession {
         Self {
             connection_state: ConnectionState::Disconnected,
             connected_since: None,
+            live_baud_rate: None,
+            current_dtr: None,
+            current_rts: None,
             stats: BrokerStats::default(),
             throughput: ThroughputTracker::new(),
             terminal: TerminalBuffer::new(),
@@ -127,6 +139,7 @@ impl ConnectionSession {
     pub fn live_endpoint_label(server: &IpcServer) -> String {
         match server.endpoint() {
             BoundEndpoint::TcpLoopback(addr) => addr.to_string(),
+            BoundEndpoint::Rfc2217(addr) => format!("rfc2217://{addr}"),
             BoundEndpoint::UnixSocket(path) => path.display().to_string(),
             BoundEndpoint::UnixPty {
                 slave_path,
@@ -217,6 +230,9 @@ impl ConnectionSession {
         self.subscriber = Some(subscriber);
         self.connection_state = ConnectionState::Connected;
         self.connected_since = Some(Instant::now());
+        self.live_baud_rate = Some(cfg.baud_rate);
+        self.current_dtr = None;
+        self.current_rts = None;
         self.throughput.reset();
 
         Ok(())
@@ -267,6 +283,9 @@ impl ConnectionSession {
         self.session_guard = None;
         self.connection_state = ConnectionState::Disconnected;
         self.connected_since = None;
+        self.live_baud_rate = None;
+        self.current_dtr = None;
+        self.current_rts = None;
         self.throughput.reset();
     }
 
@@ -310,6 +329,7 @@ impl ConnectionSession {
 
         let endpoint_label = match server.endpoint() {
             BoundEndpoint::TcpLoopback(addr) => addr.to_string(),
+            BoundEndpoint::Rfc2217(addr) => format!("rfc2217://{addr}"),
             BoundEndpoint::UnixSocket(path) => {
                 if let Some(ref mut guard) = self.session_guard {
                     let _ = guard.register_resource(path.clone());
@@ -393,8 +413,18 @@ impl ConnectionSession {
         results
     }
 
-    /// Send raw bytes directly through the active broker engine.
+    /// Send raw bytes directly through the active broker engine as interactive GUI terminal.
     pub fn send_raw_bytes(&mut self, bytes: &[u8], local_echo: bool) -> Result<usize, BrokerError> {
+        self.send_raw_bytes_as(CLIENT_ID_GUI_TERMINAL, bytes, local_echo)
+    }
+
+    /// Send raw bytes directly through the active broker engine with an explicit `client_id`.
+    pub fn send_raw_bytes_as(
+        &mut self,
+        client_id: u64,
+        bytes: &[u8],
+        local_echo: bool,
+    ) -> Result<usize, BrokerError> {
         if bytes.is_empty() {
             return Ok(0);
         }
@@ -404,7 +434,7 @@ impl ConnectionSession {
             .ok_or_else(|| BrokerError::Transport("Not connected".to_string()))?;
 
         handle.try_send_command(BrokerCommand::Write {
-            client_id: 0,
+            client_id,
             payload: Bytes::copy_from_slice(bytes),
         })?;
         if local_echo {

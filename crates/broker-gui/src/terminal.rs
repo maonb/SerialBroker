@@ -19,6 +19,11 @@ pub const MAX_TERM_COLS: usize = 500;
 /// Maximum number of completed scrollback lines retained in the terminal buffer.
 pub const MAX_TERMINAL_LINES: usize = 2000;
 
+/// Maximum characters stored in a single logical primary-screen line before hard-wrapping.
+/// Protects memory against chips streaming continuously without newlines while keeping
+/// very long lines (JSON, hex dumps, debug tables) intact for soft-wrap or horizontal scroll.
+pub const MAX_LINE_COLS: usize = 8192;
+
 /// Maximum parameter buffer length for a single CSI escape sequence.
 pub const MAX_CSI_PARAM_BYTES: usize = 64;
 
@@ -106,6 +111,22 @@ pub struct TerminalSpan {
     pub underline: bool,
 }
 
+/// A completed scrollback line with cached character length for O(1) wrap/scroll calculations.
+#[derive(Debug, Clone)]
+struct ScrollbackLine {
+    spans: Vec<TerminalSpan>,
+    char_len: usize,
+}
+
+/// One visual row slice mapped to a logical terminal row (`[col_start..col_end)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisualRowSlice {
+    pub logical_row: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+    pub is_continuation: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TermCell {
     ch: char,
@@ -186,6 +207,7 @@ struct SavedCursor {
 struct ScreenGrid {
     rows: usize,
     cols: usize,
+    preserve_long_lines: bool,
     cells: Vec<Vec<TermCell>>,
     cursor_row: usize,
     cursor_col: usize,
@@ -196,12 +218,13 @@ struct ScreenGrid {
 }
 
 impl ScreenGrid {
-    fn new(rows: usize, cols: usize) -> Self {
+    fn new(rows: usize, cols: usize, preserve_long_lines: bool) -> Self {
         let rows = rows.clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
         let cols = cols.clamp(MIN_TERM_COLS, MAX_TERM_COLS);
         Self {
             rows,
             cols,
+            preserve_long_lines,
             cells: vec![vec![TermCell::default(); cols]; rows],
             cursor_row: 0,
             cursor_col: 0,
@@ -215,6 +238,10 @@ impl ScreenGrid {
     fn clear_all(&mut self, bg: egui::Color32) {
         let blank = TermCell::blank(bg);
         for row in &mut self.cells {
+            row.truncate(self.cols);
+            if row.len() < self.cols {
+                row.resize(self.cols, blank);
+            }
             row.fill(blank);
         }
         self.pending_wrap = false;
@@ -229,13 +256,24 @@ impl ScreenGrid {
         self.saved_cursor = None;
     }
 
-    fn resize(&mut self, new_rows: usize, new_cols: usize, mut scrollback_sink: Option<&mut VecDeque<Vec<TerminalSpan>>>) {
+    fn resize(
+        &mut self,
+        new_rows: usize,
+        new_cols: usize,
+        mut scrollback_sink: Option<&mut VecDeque<ScrollbackLine>>,
+    ) {
         let new_rows = new_rows.clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
         let new_cols = new_cols.clamp(MIN_TERM_COLS, MAX_TERM_COLS);
 
         if new_cols != self.cols {
             for row in &mut self.cells {
-                row.resize(new_cols, TermCell::default());
+                if self.preserve_long_lines {
+                    // Never truncate non-blank characters on the primary screen when narrowing.
+                    let keep = row_trimmed_len(row).max(new_cols);
+                    row.resize(keep, TermCell::default());
+                } else {
+                    row.resize(new_cols, TermCell::default());
+                }
             }
             self.cols = new_cols;
         }
@@ -264,7 +302,12 @@ impl ScreenGrid {
         self.scroll_top = 0;
         self.scroll_bottom = self.rows.saturating_sub(1);
         self.cursor_row = self.cursor_row.min(self.rows.saturating_sub(1));
-        self.cursor_col = self.cursor_col.min(self.cols.saturating_sub(1));
+        let max_col = if self.preserve_long_lines {
+            MAX_LINE_COLS.saturating_sub(1)
+        } else {
+            self.cols.saturating_sub(1)
+        };
+        self.cursor_col = self.cursor_col.min(max_col);
         self.pending_wrap = false;
     }
 
@@ -282,7 +325,12 @@ impl ScreenGrid {
         (max_row + 1).min(self.rows)
     }
 
-    fn scroll_up_region(&mut self, count: usize, bg: egui::Color32, mut scrollback_sink: Option<&mut VecDeque<Vec<TerminalSpan>>>) {
+    fn scroll_up_region(
+        &mut self,
+        count: usize,
+        bg: egui::Color32,
+        mut scrollback_sink: Option<&mut VecDeque<ScrollbackLine>>,
+    ) {
         let top = self.scroll_top.min(self.rows.saturating_sub(1));
         let bottom = self.scroll_bottom.min(self.rows.saturating_sub(1));
         if top > bottom {
@@ -316,13 +364,16 @@ impl ScreenGrid {
     }
 }
 
-fn push_scrollback_row(scrollback: &mut VecDeque<Vec<TerminalSpan>>, row: &[TermCell]) {
+fn push_scrollback_row(scrollback: &mut VecDeque<ScrollbackLine>, row: &[TermCell]) {
     if scrollback.len() >= MAX_TERMINAL_LINES {
         scrollback.pop_front();
     }
     let trimmed_len = row_trimmed_len(row);
     let spans = cells_to_spans(&row[..trimmed_len]);
-    scrollback.push_back(spans);
+    scrollback.push_back(ScrollbackLine {
+        spans,
+        char_len: trimmed_len,
+    });
 }
 
 fn row_trimmed_len(row: &[TermCell]) -> usize {
@@ -346,7 +397,7 @@ enum AnsiState {
 /// Bounded VT100/ANSI 2D terminal emulator suitable for serial consoles, shells, and full-screen TUIs (`vi`, `nano`, `htop`, `clear`).
 pub struct TerminalBuffer {
     /// Completed scrollback lines above the primary viewport.
-    lines: VecDeque<Vec<TerminalSpan>>,
+    lines: VecDeque<ScrollbackLine>,
     primary: ScreenGrid,
     alternate: ScreenGrid,
     in_alt_screen: bool,
@@ -380,8 +431,8 @@ impl TerminalBuffer {
     pub fn new() -> Self {
         Self {
             lines: VecDeque::with_capacity(MAX_TERMINAL_LINES),
-            primary: ScreenGrid::new(DEFAULT_TERM_ROWS, DEFAULT_TERM_COLS),
-            alternate: ScreenGrid::new(DEFAULT_TERM_ROWS, DEFAULT_TERM_COLS),
+            primary: ScreenGrid::new(DEFAULT_TERM_ROWS, DEFAULT_TERM_COLS, true),
+            alternate: ScreenGrid::new(DEFAULT_TERM_ROWS, DEFAULT_TERM_COLS, false),
             in_alt_screen: false,
             fg_color: TERMINAL_FG,
             bg_color: egui::Color32::TRANSPARENT,
@@ -404,6 +455,11 @@ impl TerminalBuffer {
     /// Current viewport dimensions `(rows, cols)`.
     pub fn size(&self) -> (usize, usize) {
         (self.primary.rows, self.primary.cols)
+    }
+
+    /// Whether the alternate screen buffer (e.g. `vi`, `nano`, `htop`) is currently active.
+    pub fn in_alt_screen(&self) -> bool {
+        self.in_alt_screen
     }
 
     /// Whether DECCKM (Application Cursor Keys) mode is active.
@@ -558,7 +614,7 @@ impl TerminalBuffer {
     pub fn row_len(&self, row: usize) -> usize {
         let sb_len = self.scrollback_offset();
         if row < sb_len {
-            self.lines[row].iter().map(|s| s.text.chars().count()).sum()
+            self.lines[row].char_len
         } else {
             let screen_row = row - sb_len;
             self.active_screen()
@@ -566,6 +622,85 @@ impl TerminalBuffer {
                 .get(screen_row)
                 .map_or(0, |r| row_trimmed_len(r))
         }
+    }
+
+    /// Display length of row `row`, including the active cursor cell if visible on that row.
+    pub fn row_display_len(&self, row: usize, show_cursor: bool) -> usize {
+        let trimmed = self.row_len(row);
+        let sb_len = self.scrollback_offset();
+        if row >= sb_len && show_cursor && self.cursor_visible {
+            let s = self.active_screen();
+            if (row - sb_len) == s.cursor_row {
+                let max_col = if s.preserve_long_lines {
+                    MAX_LINE_COLS.saturating_sub(1)
+                } else {
+                    s.cols.saturating_sub(1)
+                };
+                return trimmed.max(s.cursor_col.min(max_col) + 1);
+            }
+        }
+        trimmed
+    }
+
+    /// Maximum character width across all scrollback and visible screen rows.
+    pub fn max_row_len(&self) -> usize {
+        let total = self.line_count();
+        let mut max_len = 0usize;
+        for row in 0..total {
+            max_len = max_len.max(self.row_len(row));
+        }
+        max_len
+    }
+
+    /// Build visual row slices for either soft-wrapped display (`wrap == true`) or
+    /// 1-to-1 unwrapped horizontal-scroll display (`wrap == false` or `in_alt_screen`).
+    pub fn build_visual_rows(
+        &self,
+        view_cols: usize,
+        wrap: bool,
+        show_cursor: bool,
+    ) -> Vec<VisualRowSlice> {
+        let total = self.line_count().max(1);
+        let effective_wrap = wrap && !self.in_alt_screen;
+        let cols = view_cols.max(1);
+        let mut out = Vec::with_capacity(total);
+
+        if !effective_wrap {
+            for r in 0..total {
+                out.push(VisualRowSlice {
+                    logical_row: r,
+                    col_start: 0,
+                    col_end: self.row_display_len(r, show_cursor),
+                    is_continuation: false,
+                });
+            }
+            return out;
+        }
+
+        for r in 0..total {
+            let len = self.row_display_len(r, show_cursor);
+            if len <= cols {
+                out.push(VisualRowSlice {
+                    logical_row: r,
+                    col_start: 0,
+                    col_end: len,
+                    is_continuation: false,
+                });
+            } else {
+                let mut start = 0usize;
+                while start < len {
+                    let end = (start + cols).min(len);
+                    out.push(VisualRowSlice {
+                        logical_row: r,
+                        col_start: start,
+                        col_end: end,
+                        is_continuation: start > 0,
+                    });
+                    start = end;
+                }
+            }
+        }
+        out
     }
 
     /// Set the active selection range.
@@ -701,19 +836,38 @@ impl TerminalBuffer {
         out
     }
 
-    /// Build a monospace `LayoutJob` for row `row`, applying selection highlight and active cursor.
+    /// Build a monospace `LayoutJob` for an entire logical row `row`, applying selection highlight and active cursor.
+    #[allow(dead_code)]
     pub fn build_row_layout_job(
         &self,
         row: usize,
         font_id: &egui::FontId,
         show_cursor: bool,
     ) -> egui::text::LayoutJob {
+        let slice = VisualRowSlice {
+            logical_row: row,
+            col_start: 0,
+            col_end: self.row_display_len(row, show_cursor),
+            is_continuation: false,
+        };
+        self.build_visual_row_layout_job(slice, font_id, show_cursor)
+    }
+
+    /// Build a monospace `LayoutJob` for a visual row slice (`col_start..col_end` of `logical_row`),
+    /// applying ANSI styling, selection highlight, and active cursor highlight.
+    pub fn build_visual_row_layout_job(
+        &self,
+        slice: VisualRowSlice,
+        font_id: &egui::FontId,
+        show_cursor: bool,
+    ) -> egui::text::LayoutJob {
         let mut job = egui::text::LayoutJob::default();
+        let row = slice.logical_row;
         let sb_len = self.scrollback_offset();
 
         let row_cells: Vec<TermCell> = if row < sb_len {
-            let mut cells = Vec::new();
-            for span in &self.lines[row] {
+            let mut cells = Vec::with_capacity(self.lines[row].char_len);
+            for span in &self.lines[row].spans {
                 for ch in span.text.chars() {
                     cells.push(TermCell {
                         ch,
@@ -743,11 +897,13 @@ impl TerminalBuffer {
         };
 
         let cursor_col = if is_cursor_row {
-            Some(
-                self.active_screen()
-                    .cursor_col
-                    .min(self.active_screen().cols.saturating_sub(1)),
-            )
+            let s = self.active_screen();
+            let max_col = if s.preserve_long_lines {
+                MAX_LINE_COLS.saturating_sub(1)
+            } else {
+                s.cols.saturating_sub(1)
+            };
+            Some(s.cursor_col.min(max_col))
         } else {
             None
         };
@@ -755,13 +911,15 @@ impl TerminalBuffer {
         let trimmed_len = row_trimmed_len(&row_cells);
         let sel_range = self.selection_cols_for_row(row, trimmed_len);
 
-        let display_len = match cursor_col {
+        let full_display_len = match cursor_col {
             Some(c) => trimmed_len.max(c + 1),
             None => trimmed_len,
         };
+        let col_start = slice.col_start.min(full_display_len);
+        let col_end = slice.col_end.min(full_display_len);
 
-        if display_len == 0 {
-            let bg = if sel_range.is_some() {
+        if col_start >= col_end {
+            let bg = if !slice.is_continuation && sel_range.is_some() {
                 SELECTION_BG
             } else {
                 egui::Color32::TRANSPARENT
@@ -784,7 +942,7 @@ impl TerminalBuffer {
         let mut run_bg = egui::Color32::TRANSPARENT;
         let mut run_underline = false;
 
-        for col in 0..display_len {
+        for col in col_start..col_end {
             let cell = row_cells.get(col).copied().unwrap_or_default();
             let (base_fg, base_bg) = cell.effective_colors();
             let is_cursor = cursor_col == Some(col);
@@ -849,7 +1007,11 @@ impl TerminalBuffer {
     fn row_chars(&self, row: usize) -> Vec<char> {
         let sb_len = self.scrollback_offset();
         if row < sb_len {
-            self.lines[row].iter().flat_map(|s| s.text.chars()).collect()
+            self.lines[row]
+                .spans
+                .iter()
+                .flat_map(|s| s.text.chars())
+                .collect()
         } else {
             let screen_row = row - sb_len;
             if let Some(r) = self.active_screen().cells.get(screen_row) {
@@ -955,14 +1117,22 @@ impl TerminalBuffer {
 
         let screen = self.active_screen_mut();
         let row = screen.cursor_row.min(screen.rows.saturating_sub(1));
-        let col = screen.cursor_col.min(screen.cols.saturating_sub(1));
+        let col_limit = if screen.preserve_long_lines {
+            MAX_LINE_COLS
+        } else {
+            screen.cols
+        };
+        let col = screen.cursor_col.min(col_limit.saturating_sub(1));
+        if col >= screen.cells[row].len() {
+            screen.cells[row].resize(col + 1, TermCell::default());
+        }
         screen.cells[row][col] = cell;
 
-        if col + 1 < screen.cols {
+        if col + 1 < col_limit {
             screen.cursor_col = col + 1;
             screen.pending_wrap = false;
         } else {
-            screen.cursor_col = screen.cols.saturating_sub(1);
+            screen.cursor_col = col_limit.saturating_sub(1);
             screen.pending_wrap = auto_wrap;
         }
     }
@@ -1045,7 +1215,12 @@ impl TerminalBuffer {
                 '\t' => {
                     let s = self.active_screen_mut();
                     let next_tab = ((s.cursor_col / 8) + 1) * 8;
-                    s.cursor_col = next_tab.min(s.cols.saturating_sub(1));
+                    let max_col = if s.preserve_long_lines {
+                        MAX_LINE_COLS.saturating_sub(1)
+                    } else {
+                        s.cols.saturating_sub(1)
+                    };
+                    s.cursor_col = next_tab.min(max_col);
                     s.pending_wrap = false;
                 }
                 '\x07' | '\x7f' => {}
@@ -1171,7 +1346,12 @@ impl TerminalBuffer {
             'C' => {
                 let n = p0.max(1);
                 let s = self.active_screen_mut();
-                s.cursor_col = (s.cursor_col + n).min(s.cols.saturating_sub(1));
+                let max_col = if s.preserve_long_lines {
+                    MAX_LINE_COLS.saturating_sub(1)
+                } else {
+                    s.cols.saturating_sub(1)
+                };
+                s.cursor_col = (s.cursor_col + n).min(max_col);
                 s.pending_wrap = false;
             }
             'D' => {
@@ -1197,7 +1377,12 @@ impl TerminalBuffer {
             'G' | '`' => {
                 let col = p0.max(1);
                 let s = self.active_screen_mut();
-                s.cursor_col = (col - 1).min(s.cols.saturating_sub(1));
+                let max_col = if s.preserve_long_lines {
+                    MAX_LINE_COLS.saturating_sub(1)
+                } else {
+                    s.cols.saturating_sub(1)
+                };
+                s.cursor_col = (col - 1).min(max_col);
                 s.pending_wrap = false;
             }
             'd' => {
@@ -1222,8 +1407,13 @@ impl TerminalBuffer {
                 } else {
                     (row - 1).min(s.rows.saturating_sub(1))
                 };
+                let max_col = if s.preserve_long_lines {
+                    MAX_LINE_COLS.saturating_sub(1)
+                } else {
+                    s.cols.saturating_sub(1)
+                };
                 s.cursor_row = target_row;
-                s.cursor_col = (col - 1).min(s.cols.saturating_sub(1));
+                s.cursor_col = (col - 1).min(max_col);
                 s.pending_wrap = false;
             }
             'K' => {
@@ -1231,11 +1421,21 @@ impl TerminalBuffer {
                 let blank = TermCell::blank(bg);
                 let s = self.active_screen_mut();
                 let r = s.cursor_row.min(s.rows.saturating_sub(1));
-                let c = s.cursor_col.min(s.cols.saturating_sub(1));
+                let row = &mut s.cells[r];
+                let len = row.len();
+                let c = s.cursor_col.min(len.saturating_sub(1));
                 match p0 {
-                    0 => s.cells[r][c..].fill(blank),
-                    1 => s.cells[r][..=c].fill(blank),
-                    2 => s.cells[r].fill(blank),
+                    0 => {
+                        if s.cursor_col < len {
+                            row[s.cursor_col..].fill(blank);
+                        }
+                    }
+                    1 => {
+                        if len > 0 {
+                            row[..=c].fill(blank);
+                        }
+                    }
+                    2 => row.fill(blank),
                     _ => {}
                 }
                 s.pending_wrap = false;
@@ -1250,10 +1450,12 @@ impl TerminalBuffer {
                 }
                 let s = self.active_screen_mut();
                 let r = s.cursor_row.min(s.rows.saturating_sub(1));
-                let c = s.cursor_col.min(s.cols.saturating_sub(1));
                 match p0 {
                     0 => {
-                        s.cells[r][c..].fill(blank);
+                        let len = s.cells[r].len();
+                        if s.cursor_col < len {
+                            s.cells[r][s.cursor_col..].fill(blank);
+                        }
                         for row in (r + 1)..s.rows {
                             s.cells[row].fill(blank);
                         }
@@ -1262,7 +1464,11 @@ impl TerminalBuffer {
                         for row in s.cells.iter_mut().take(r) {
                             row.fill(blank);
                         }
-                        s.cells[r][..=c].fill(blank);
+                        let len = s.cells[r].len();
+                        if len > 0 {
+                            let c = s.cursor_col.min(len.saturating_sub(1));
+                            s.cells[r][..=c].fill(blank);
+                        }
                     }
                     2 | 3 => {
                         s.clear_all(bg);
@@ -1306,11 +1512,14 @@ impl TerminalBuffer {
                 let blank = TermCell::blank(bg);
                 let s = self.active_screen_mut();
                 let r = s.cursor_row.min(s.rows.saturating_sub(1));
-                let c = s.cursor_col.min(s.cols.saturating_sub(1));
-                let count = n.min(s.cols - c);
                 let row = &mut s.cells[r];
-                row.copy_within(c..(s.cols - count), c + count);
-                row[c..(c + count)].fill(blank);
+                let len = row.len();
+                if s.cursor_col < len {
+                    let c = s.cursor_col;
+                    let count = n.min(len - c);
+                    row.copy_within(c..(len - count), c + count);
+                    row[c..(c + count)].fill(blank);
+                }
                 s.pending_wrap = false;
             }
             'P' => {
@@ -1319,11 +1528,14 @@ impl TerminalBuffer {
                 let blank = TermCell::blank(bg);
                 let s = self.active_screen_mut();
                 let r = s.cursor_row.min(s.rows.saturating_sub(1));
-                let c = s.cursor_col.min(s.cols.saturating_sub(1));
-                let count = n.min(s.cols - c);
                 let row = &mut s.cells[r];
-                row.copy_within((c + count)..s.cols, c);
-                row[(s.cols - count)..].fill(blank);
+                let len = row.len();
+                if s.cursor_col < len {
+                    let c = s.cursor_col;
+                    let count = n.min(len - c);
+                    row.copy_within((c + count)..len, c);
+                    row[(len - count)..].fill(blank);
+                }
                 s.pending_wrap = false;
             }
             'X' => {
@@ -1332,9 +1544,13 @@ impl TerminalBuffer {
                 let blank = TermCell::blank(bg);
                 let s = self.active_screen_mut();
                 let r = s.cursor_row.min(s.rows.saturating_sub(1));
-                let c = s.cursor_col.min(s.cols.saturating_sub(1));
-                let end = (c + n).min(s.cols);
-                s.cells[r][c..end].fill(blank);
+                let row = &mut s.cells[r];
+                let len = row.len();
+                if s.cursor_col < len {
+                    let c = s.cursor_col;
+                    let end = (c + n).min(len);
+                    row[c..end].fill(blank);
+                }
                 s.pending_wrap = false;
             }
             'S' => {
@@ -1857,7 +2073,11 @@ mod tests {
             term.push_bytes(format!("row-{i}\r\n").as_bytes());
         }
         assert_eq!(term.lines.len(), MAX_TERMINAL_LINES);
-        let first_line: String = term.lines[0].iter().map(|s| s.text.as_str()).collect();
+        let first_line: String = term.lines[0]
+            .spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
         // 23 lines remain on the 24-row primary screen, so 50 - 23 = 27 were evicted.
         assert_eq!(first_line, "row-27");
     }
@@ -2213,5 +2433,57 @@ mod tests {
         );
         term.push_bytes(b"\x1b[?1l");
         assert!(!term.application_cursor_keys());
+    }
+
+    #[test]
+    fn long_lines_preserve_tail_across_resize_and_soft_wrap() {
+        let mut term = TerminalBuffer::new();
+        term.resize(10, 40);
+
+        // Chip blasts a 250-char single line without newlines (e.g. long JSON / debug stream)
+        let long_line: String = (0..250).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        term.push_bytes(long_line.as_bytes());
+        assert_eq!(term.line_count(), 1);
+        assert_eq!(term.row_len(0), 250);
+        assert_eq!(term.max_row_len(), 250);
+        assert_eq!(term.plain_text(), long_line);
+
+        // Narrowing viewport must NOT truncate the trailing characters
+        term.resize(10, 25);
+        assert_eq!(term.row_len(0), 250);
+        assert_eq!(term.plain_text(), long_line);
+
+        // Visual soft-wrap splits 250 chars at 25 cols into 10 visual slices
+        let wrapped = term.build_visual_rows(25, true, false);
+        assert_eq!(wrapped.len(), 10);
+        assert_eq!(wrapped[0].col_start, 0);
+        assert_eq!(wrapped[0].col_end, 25);
+        assert!(!wrapped[0].is_continuation);
+        assert_eq!(wrapped[9].col_start, 225);
+        assert_eq!(wrapped[9].col_end, 250);
+        assert!(wrapped[9].is_continuation);
+
+        // Unwrapped mode keeps 1 visual row covering the full 250 columns for horizontal scroll
+        let unwrapped = term.build_visual_rows(25, false, false);
+        assert_eq!(unwrapped.len(), 1);
+        assert_eq!(unwrapped[0].col_start, 0);
+        assert_eq!(unwrapped[0].col_end, 250);
+
+        // LayoutJob for the trailing wrapped slice contains the exact tail characters
+        let font_id = egui::FontId::monospace(13.5);
+        let tail_job = term.build_visual_row_layout_job(wrapped[9], &font_id, false);
+        assert_eq!(tail_job.text, &long_line[225..250]);
+
+        // Triple-click line select copies the entire unbroken 250-char line
+        term.select_line(0);
+        assert_eq!(term.selected_text().as_deref(), Some(long_line.as_str()));
+
+        // Streaming beyond MAX_LINE_COLS safely wraps to a new logical line without losing data
+        let mut flood = TerminalBuffer::new();
+        let over = "X".repeat(MAX_LINE_COLS + 10);
+        flood.push_bytes(over.as_bytes());
+        assert_eq!(flood.line_count(), 2);
+        assert_eq!(flood.row_len(0), MAX_LINE_COLS);
+        assert_eq!(flood.row_len(1), 10);
     }
 }

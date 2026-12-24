@@ -542,6 +542,12 @@ fn render_vports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
                 *port,
                 format!("/tmp/serialbroker-{}.sock", vp.id),
             ),
+            VirtualPortKind::Rfc2217 { port } => (
+                VportTransportKind::Rfc2217,
+                format!("/tmp/ttyV-{}", vp.id),
+                *port,
+                format!("/tmp/serialbroker-{}.sock", vp.id),
+            ),
             VirtualPortKind::NamedPipe { .. } => (
                 VportTransportKind::Tcp,
                 format!("/tmp/ttyV-{}", vp.id),

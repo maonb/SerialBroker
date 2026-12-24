@@ -3,6 +3,7 @@
 pub mod ipc;
 pub mod mock;
 pub mod pty;
+pub mod rfc2217;
 pub mod scanner;
 pub mod serial;
 
@@ -41,4 +42,30 @@ pub trait SerialTransport: Send + Sync {
 
     /// Cleanly close the transport.
     async fn close(&mut self) -> Result<(), BrokerError>;
+
+    /// Update the serial baud rate at runtime.
+    async fn set_baud_rate(&mut self, _baud_rate: u32) -> Result<(), BrokerError> {
+        Err(BrokerError::Unsupported(
+            "set_baud_rate not supported by transport".to_string(),
+        ))
+    }
+
+    /// Set the DTR (Data Terminal Ready) control line level.
+    async fn set_dtr(&mut self, _level: bool) -> Result<(), BrokerError> {
+        Err(BrokerError::Unsupported(
+            "set_dtr not supported by transport".to_string(),
+        ))
+    }
+
+    /// Set the RTS (Request To Send) control line level.
+    async fn set_rts(&mut self, _level: bool) -> Result<(), BrokerError> {
+        Err(BrokerError::Unsupported(
+            "set_rts not supported by transport".to_string(),
+        ))
+    }
+
+    /// Purge hardware RX and/or TX buffers.
+    async fn purge(&mut self, _rx: bool, _tx: bool) -> Result<(), BrokerError> {
+        Ok(())
+    }
 }

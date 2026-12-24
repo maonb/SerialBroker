@@ -222,8 +222,20 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
             sample.iter().map(|&c| f.glyph_width(&font_id, c)).sum::<f32>() / sample.len() as f32;
         (avg_w.max(1.0), f.row_height(&font_id).max(font_size))
     });
-    let total_rows = app.session.terminal.line_count().max(1);
+    let total_logical_rows = app.session.terminal.line_count().max(1);
+    let max_line_cols = app.session.terminal.max_row_len();
+    let in_alt_screen = app.session.terminal.in_alt_screen();
+    let effective_wrap = app.config.ui.terminal_wrap && !in_alt_screen;
     let line_ending: LineEnding = app.current_profile().line_ending.into();
+
+    // Estimate visible viewport columns ahead of layout so visual soft-wrap fits cleanly
+    // without clipping any trailing characters on the right edge.
+    let scrollbar_reserve = ui.spacing().scroll.bar_width
+        + ui.spacing().scroll.bar_inner_margin
+        + ui.spacing().scroll.bar_outer_margin;
+    let estimated_inner_w = (ui.available_width() - 16.0 - scrollbar_reserve - 4.0).max(char_width);
+    let view_cols = ((estimated_inner_w / char_width).floor() as usize)
+        .clamp(MIN_TERM_COLS, MAX_TERM_COLS);
 
     // Compact terminal header bar (never overlaps UART text)
     ui.horizontal(|ui| {
@@ -255,13 +267,51 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
                 copy_terminal_to_clipboard(app, ctx, false);
             }
             ui.checkbox(&mut app.auto_scroll, "Auto-scroll");
+            if ui
+                .checkbox(&mut app.config.ui.terminal_wrap, "Wrap")
+                .on_hover_text(
+                    "Soft-wrap long lines to fit frame (Alt+Z). Uncheck for horizontal scrollbar (Shift+Wheel).",
+                )
+                .changed()
+            {
+                app.mark_config_dirty();
+            }
+            if ui
+                .checkbox(&mut app.config.ui.show_tx_in_terminal, "TX")
+                .on_hover_text("Annotate Send-bar and external client TX payloads in terminal")
+                .changed()
+            {
+                app.mark_config_dirty();
+            }
             let mut echo = app.current_profile().local_echo;
             if ui.checkbox(&mut echo, "Echo").changed() {
                 app.current_profile_mut().local_echo = echo;
             }
-            ui.small(format!("Ln {}", app.session.terminal.line_count()));
+            if max_line_cols > view_cols && !in_alt_screen {
+                if effective_wrap {
+                    ui.small(format!("Ln {total_logical_rows} · Max {max_line_cols}c"))
+                        .on_hover_text("Long lines are soft-wrapped to fit viewport");
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(235, 195, 65),
+                        format!("↔ Max {max_line_cols}c"),
+                    )
+                    .on_hover_text(
+                        "Lines exceed frame width — use bottom scrollbar, Shift+Wheel, or enable Wrap (Alt+Z)",
+                    );
+                }
+            } else {
+                ui.small(format!("Ln {total_logical_rows}"));
+            }
         });
     });
+
+    let visual_rows = app
+        .session
+        .terminal
+        .build_visual_rows(view_cols, effective_wrap, is_focused);
+    let total_visual_rows = visual_rows.len().max(1);
+    let has_horizontal_overflow = !effective_wrap && max_line_cols > view_cols;
 
     let mut first_row_top = ui.cursor().top();
     let mut content_left = ui.cursor().left();
@@ -277,23 +327,33 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
             // virtual scroll height with `row_height + 0.0` instead of `row_height + 3.0`
             // (which otherwise leaves ~3px * visible_rows of empty black gap at the bottom).
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::vertical()
+            let scroll = if effective_wrap {
+                egui::ScrollArea::vertical()
+            } else {
+                egui::ScrollArea::both()
+            };
+            scroll
                 .id_salt("terminal_scroll")
                 .auto_shrink([false, false])
-                // Disable drag-to-scroll so vertical mouse drags select multiple lines cleanly.
+                // Disable drag-to-scroll so mouse drags select text cleanly.
                 .drag_to_scroll(false)
                 // Pause auto-scroll while actively dragging a text selection.
                 .stick_to_bottom(app.auto_scroll && app.drag_anchor.is_none())
-                .show_rows(ui, row_height, total_rows, |ui, row_range| {
+                .show_rows(ui, row_height, total_visual_rows, |ui, row_range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    if !effective_wrap {
+                        let min_w = ((max_line_cols.max(view_cols) + 2) as f32) * char_width;
+                        ui.set_min_width(min_w);
+                    }
                     visible_start = row_range.start;
                     first_row_top = ui.cursor().top();
                     content_left = ui.cursor().left();
-                    for row_idx in row_range {
+                    for vis_idx in row_range {
+                        let slice = visual_rows[vis_idx];
                         let job = app
                             .session
                             .terminal
-                            .build_row_layout_job(row_idx, &font_id, is_focused);
+                            .build_visual_row_layout_job(slice, &font_id, is_focused);
                         ui.add(
                             egui::Label::new(job)
                                 .selectable(false)
@@ -304,23 +364,23 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         })
         .inner;
 
-    // Exclude the vertical scrollbar gutter so clicks on the scrollbar are not swallowed.
-    let scrollbar_reserve = ui.spacing().scroll.bar_width
-        + ui.spacing().scroll.bar_inner_margin
-        + ui.spacing().scroll.bar_outer_margin;
+    // Exclude the scrollbar gutters so clicks/drags on scrollbars are not swallowed.
     let mut term_rect = scroll_out.inner_rect;
     if term_rect.width() > scrollbar_reserve + 16.0 {
         term_rect.max.x -= scrollbar_reserve;
+    }
+    if has_horizontal_overflow && term_rect.height() > scrollbar_reserve + 16.0 {
+        term_rect.max.y -= scrollbar_reserve;
     }
 
     // Keep the 2D VT100 screen grid synchronized with the visible terminal pane dimensions.
     if term_rect.width() > char_width * (MIN_TERM_COLS as f32)
         && term_rect.height() > row_height * (MIN_TERM_ROWS as f32)
     {
-        let fit_cols =
-            ((term_rect.width() / char_width).floor() as usize).clamp(MIN_TERM_COLS, MAX_TERM_COLS);
-        let fit_rows =
-            ((term_rect.height() / row_height).floor() as usize).clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
+        let fit_cols = ((term_rect.width() / char_width).floor() as usize)
+            .clamp(MIN_TERM_COLS, MAX_TERM_COLS);
+        let fit_rows = ((term_rect.height() / row_height).floor() as usize)
+            .clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
         if (fit_rows, fit_cols) != app.session.terminal.size() {
             app.session.terminal.resize(fit_rows, fit_cols);
             ctx.request_repaint();
@@ -329,11 +389,19 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
 
     let pos_to_term = |p: egui::Pos2, term: &TerminalBuffer| -> TermPos {
         let rel_row = ((p.y - first_row_top) / row_height).floor() as isize;
-        let row = (visible_start as isize + rel_row).clamp(0, (total_rows - 1) as isize) as usize;
-        let col = ((p.x - content_left).max(0.0) / char_width).round() as usize;
+        let vis_idx =
+            (visible_start as isize + rel_row).clamp(0, (total_visual_rows - 1) as isize) as usize;
+        let slice = visual_rows[vis_idx];
+        let raw_vis_col = ((p.x - content_left).max(0.0) / char_width).round() as usize;
+        let slice_len = slice.col_end.saturating_sub(slice.col_start);
+        let vis_col = if effective_wrap {
+            raw_vis_col.min(slice_len)
+        } else {
+            raw_vis_col
+        };
         TermPos {
-            row,
-            col: col.min(term.row_len(row)),
+            row: slice.logical_row,
+            col: (slice.col_start + vis_col).min(term.row_len(slice.logical_row)),
         }
     };
 
@@ -408,20 +476,34 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
             let head = pos_to_term(ptr, &app.session.terminal);
             app.session.terminal.set_selection(anchor, head);
 
-            // Auto-scroll when dragging above or below the visible terminal pane
-            // so users can easily select across many lines.
-            let scroll_step = if ptr.y < term_rect.top() {
+            // Auto-scroll when dragging outside the visible terminal pane
+            // so users can easily select across many lines or long unwrapped lines.
+            let scroll_step_y = if ptr.y < term_rect.top() {
                 -((term_rect.top() - ptr.y).min(48.0) * 0.5).max(row_height * 0.5)
             } else if ptr.y > term_rect.bottom() {
                 ((ptr.y - term_rect.bottom()).min(48.0) * 0.5).max(row_height * 0.5)
             } else {
                 0.0
             };
-            if scroll_step.abs() > f32::EPSILON {
-                let max_offset =
+            let scroll_step_x = if !effective_wrap {
+                if ptr.x < term_rect.left() {
+                    -((term_rect.left() - ptr.x).min(64.0) * 0.5).max(char_width * 2.0)
+                } else if ptr.x > term_rect.right() {
+                    ((ptr.x - term_rect.right()).min(64.0) * 0.5).max(char_width * 2.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            if scroll_step_y.abs() > f32::EPSILON || scroll_step_x.abs() > f32::EPSILON {
+                let max_offset_y =
                     (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                let max_offset_x =
+                    (scroll_out.content_size.x - scroll_out.inner_rect.width()).max(0.0);
                 let mut state = scroll_out.state;
-                state.offset.y = (state.offset.y + scroll_step).clamp(0.0, max_offset);
+                state.offset.y = (state.offset.y + scroll_step_y).clamp(0.0, max_offset_y);
+                state.offset.x = (state.offset.x + scroll_step_x).clamp(0.0, max_offset_x);
                 state.store(ctx, scroll_out.id);
                 ctx.request_repaint();
             }
@@ -491,6 +573,18 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         }
         if ui.button("Copy All").clicked() {
             copy_terminal_to_clipboard(app, ctx, true);
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui
+            .button(if app.config.ui.terminal_wrap {
+                "Disable Line Wrap (Horizontal Scroll)  (Alt+Z)"
+            } else {
+                "Enable Line Wrap  (Alt+Z)"
+            })
+            .clicked()
+        {
+            app.pending_command = Some(GuiCommand::ToggleLineWrap);
             ui.close_menu();
         }
         ui.separator();

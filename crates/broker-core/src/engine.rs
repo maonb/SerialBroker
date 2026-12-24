@@ -229,6 +229,8 @@ impl BrokerEngine {
         let join_handle = tokio::spawn(async move {
             let mut connected = true;
             let mut current_state = ConnectionState::Connected;
+            let mut current_dtr: Option<bool> = None;
+            let mut current_rts: Option<bool> = None;
             let mut seq: u64 = 1;
             let mut read_buf = vec![0u8; config.buffers.max_chunk_bytes];
             let mut frames: Vec<Bytes> = Vec::new();
@@ -252,9 +254,18 @@ impl BrokerEngine {
                                             match transport.write_all(&payload).await {
                                                 Ok(bytes_written) => {
                                                     stats.tx_bytes.fetch_add(bytes_written as u64, Ordering::Relaxed);
+                                                    let timestamp_us = SystemTime::now()
+                                                        .duration_since(UNIX_EPOCH)
+                                                        .map(|d| d.as_micros() as u64)
+                                                        .unwrap_or(0);
                                                     let _ = event_tx.send(BrokerEvent::TxAck {
                                                         client_id,
                                                         bytes_written,
+                                                    });
+                                                    let _ = event_tx.send(BrokerEvent::TxData {
+                                                        client_id,
+                                                        timestamp_us,
+                                                        payload: payload.slice(..bytes_written),
                                                     });
                                                 }
                                                 Err(_) => {
@@ -264,6 +275,90 @@ impl BrokerEngine {
                                                     });
                                                 }
                                             }
+                                        }
+                                        BrokerCommand::SetBaudRate {
+                                            client_id,
+                                            request_id,
+                                            baud_rate,
+                                        } => {
+                                            let ok = if baud_rate == 0 {
+                                                true
+                                            } else {
+                                                match transport.set_baud_rate(baud_rate).await {
+                                                    Ok(()) => {
+                                                        info!(client_id, baud_rate, "serial baud rate changed");
+                                                        true
+                                                    }
+                                                    Err(e) => {
+                                                        warn!(client_id, baud_rate, error = %e, "set_baud_rate failed");
+                                                        false
+                                                    }
+                                                }
+                                            };
+                                            let _ = event_tx.send(BrokerEvent::ControlAck {
+                                                client_id,
+                                                request_id,
+                                                baud_rate: transport.baud_rate(),
+                                                dtr: current_dtr,
+                                                rts: current_rts,
+                                                ok,
+                                            });
+                                        }
+                                        BrokerCommand::SetControlLines {
+                                            client_id,
+                                            request_id,
+                                            dtr,
+                                            rts,
+                                        } => {
+                                            let mut ok = true;
+                                            if let Some(level) = dtr {
+                                                match transport.set_dtr(level).await {
+                                                    Ok(()) => current_dtr = Some(level),
+                                                    Err(e) => {
+                                                        warn!(client_id, level, error = %e, "set_dtr failed");
+                                                        ok = false;
+                                                    }
+                                                }
+                                            }
+                                            if let Some(level) = rts {
+                                                match transport.set_rts(level).await {
+                                                    Ok(()) => current_rts = Some(level),
+                                                    Err(e) => {
+                                                        warn!(client_id, level, error = %e, "set_rts failed");
+                                                        ok = false;
+                                                    }
+                                                }
+                                            }
+                                            let _ = event_tx.send(BrokerEvent::ControlAck {
+                                                client_id,
+                                                request_id,
+                                                baud_rate: transport.baud_rate(),
+                                                dtr: current_dtr,
+                                                rts: current_rts,
+                                                ok,
+                                            });
+                                        }
+                                        BrokerCommand::Purge {
+                                            client_id,
+                                            request_id,
+                                            rx,
+                                            tx,
+                                        } => {
+                                            let ok = match transport.purge(rx, tx).await {
+                                                Ok(()) => true,
+                                                Err(e) => {
+                                                    warn!(client_id, rx, tx, error = %e, "purge failed");
+                                                    false
+                                                }
+                                            };
+                                            let _ = event_tx.send(BrokerEvent::ControlAck {
+                                                client_id,
+                                                request_id,
+                                                baud_rate: transport.baud_rate(),
+                                                dtr: current_dtr,
+                                                rts: current_rts,
+                                                ok,
+                                            });
                                         }
                                         BrokerCommand::SetFraming(mode) => {
                                             if let Err(e) = decoder.set_mode(mode) {
@@ -419,6 +514,31 @@ impl BrokerEngine {
                                                             stats: snap,
                                                         });
                                                     }
+                                                    Some(BrokerCommand::SetBaudRate {
+                                                        client_id,
+                                                        request_id,
+                                                        ..
+                                                    })
+                                                    | Some(BrokerCommand::SetControlLines {
+                                                        client_id,
+                                                        request_id,
+                                                        ..
+                                                    })
+                                                    | Some(BrokerCommand::Purge {
+                                                        client_id,
+                                                        request_id,
+                                                        ..
+                                                    }) => {
+                                                        let _ = event_tx.send(BrokerEvent::ControlAck {
+                                                            client_id,
+                                                            request_id,
+                                                            baud_rate: transport.baud_rate(),
+                                                            dtr: current_dtr,
+                                                            rts: current_rts,
+                                                            ok: false,
+                                                        });
+                                                        continue;
+                                                    }
                                                     Some(_) => {
                                                         // Other commands during reconnect – ignore for now.
                                                         continue;
@@ -474,6 +594,30 @@ impl BrokerEngine {
                                     });
                                 }
                             }
+                        }
+                        Some(BrokerCommand::SetBaudRate {
+                            client_id,
+                            request_id,
+                            ..
+                        })
+                        | Some(BrokerCommand::SetControlLines {
+                            client_id,
+                            request_id,
+                            ..
+                        })
+                        | Some(BrokerCommand::Purge {
+                            client_id,
+                            request_id,
+                            ..
+                        }) => {
+                            let _ = event_tx.send(BrokerEvent::ControlAck {
+                                client_id,
+                                request_id,
+                                baud_rate: transport.baud_rate(),
+                                dtr: current_dtr,
+                                rts: current_rts,
+                                ok: false,
+                            });
                         }
                         Some(_) => {
                             // Ignore other commands while disconnected.

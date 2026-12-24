@@ -69,6 +69,44 @@ pub fn render_menu_and_tab_bar(ctx: &egui::Context, app: &mut SerialBrokerApp) {
                     app.current_profile_mut().local_echo = echo;
                 }
                 ui.checkbox(&mut app.auto_scroll, "Auto-scroll");
+                if ui
+                    .checkbox(&mut app.config.ui.terminal_wrap, "Line Wrap  (Alt+Z)")
+                    .changed()
+                {
+                    app.mark_config_dirty();
+                }
+                if ui
+                    .checkbox(
+                        &mut app.config.ui.show_tx_in_terminal,
+                        "Show TX Annotations in Terminal",
+                    )
+                    .changed()
+                {
+                    app.mark_config_dirty();
+                }
+                ui.separator();
+                let connected = app.session.is_connected();
+                let mut dtr = app.session.current_dtr.unwrap_or(false);
+                if ui
+                    .add_enabled(connected, egui::Checkbox::new(&mut dtr, "DTR Line"))
+                    .changed()
+                {
+                    app.apply_control_lines(Some(dtr), None);
+                }
+                let mut rts = app.session.current_rts.unwrap_or(false);
+                if ui
+                    .add_enabled(connected, egui::Checkbox::new(&mut rts, "RTS Line"))
+                    .changed()
+                {
+                    app.apply_control_lines(None, Some(rts));
+                }
+                if ui
+                    .add_enabled(connected, egui::Button::new("Purge RX/TX Buffers"))
+                    .clicked()
+                {
+                    app.purge_serial_buffers(true, true);
+                    ui.close_menu();
+                }
             });
 
             ui.menu_button("Tools", |ui| {
@@ -178,6 +216,7 @@ pub fn render_menu_and_tab_bar(ctx: &egui::Context, app: &mut SerialBrokerApp) {
                 }
 
                 // Quick serial settings chip
+                let effective_baud = app.session.live_baud_rate.unwrap_or(profile.baud_rate);
                 let serial_chip = format!(
                     "{} · {} {}",
                     if profile.effective_port_path().is_empty() {
@@ -185,21 +224,58 @@ pub fn render_menu_and_tab_bar(ctx: &egui::Context, app: &mut SerialBrokerApp) {
                     } else {
                         profile.effective_port_path()
                     },
-                    profile.baud_rate,
+                    effective_baud,
                     profile.serial_short_label()
                 );
                 egui::ComboBox::from_id_salt("quick_baud_chip")
                     .selected_text(serial_chip)
                     .width(220.0)
                     .show_ui(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Custom:");
+                            let mut baud_val = app.current_profile().baud_rate;
+                            let resp = ui.add(
+                                egui::DragValue::new(&mut baud_val)
+                                    .range(1..=u32::MAX)
+                                    .speed(1000.0)
+                                    .suffix(" bps"),
+                            );
+                            if resp.changed() {
+                                app.current_profile_mut().baud_rate = baud_val;
+                                app.mark_config_dirty();
+                            }
+                            if app.session.is_connected()
+                                && (resp.lost_focus() || ui.small_button("Apply").clicked())
+                            {
+                                app.apply_baud_rate(baud_val);
+                            }
+                        });
+                        ui.separator();
                         ui.label("Quick Baud Rate:");
                         for &baud in BAUD_PRESETS {
                             if ui
-                                .selectable_label(profile.baud_rate == baud, format!("{baud}"))
+                                .selectable_label(effective_baud == baud, format!("{baud}"))
                                 .clicked()
                             {
-                                app.current_profile_mut().baud_rate = baud;
+                                app.apply_baud_rate(baud);
                             }
+                        }
+                        if app.session.is_connected() {
+                            ui.separator();
+                            ui.label("Control Lines:");
+                            ui.horizontal(|ui| {
+                                let mut dtr = app.session.current_dtr.unwrap_or(false);
+                                if ui.checkbox(&mut dtr, "DTR").changed() {
+                                    app.apply_control_lines(Some(dtr), None);
+                                }
+                                let mut rts = app.session.current_rts.unwrap_or(false);
+                                if ui.checkbox(&mut rts, "RTS").changed() {
+                                    app.apply_control_lines(None, Some(rts));
+                                }
+                                if ui.small_button("Purge").clicked() {
+                                    app.purge_serial_buffers(true, true);
+                                }
+                            });
                         }
                         ui.separator();
                         if ui.button("Edit Full Session Settings...").clicked() {

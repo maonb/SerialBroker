@@ -49,6 +49,7 @@ impl IpcAuthPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundEndpoint {
     TcpLoopback(SocketAddr),
+    Rfc2217(SocketAddr),
     UnixSocket(PathBuf),
     UnixPty {
         slave_path: PathBuf,
@@ -87,6 +88,19 @@ impl IpcServer {
                 tracing::info!(port_id = %spec.id, %local_addr, "IPC TCP loopback listener bound");
                 let task = spawn_tcp_accept_loop(listener, spec.clone(), handle, auth, shutdown_rx);
                 (BoundEndpoint::TcpLoopback(local_addr), Some(task))
+            }
+            VirtualPortKind::Rfc2217 { port } => {
+                let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, *port));
+                let listener = tokio::net::TcpListener::bind(addr).await?;
+                let local_addr = listener.local_addr()?;
+                tracing::info!(port_id = %spec.id, %local_addr, "RFC2217 loopback listener bound");
+                let task = crate::transport::rfc2217::spawn_rfc2217_accept_loop(
+                    listener,
+                    spec.clone(),
+                    handle,
+                    shutdown_rx,
+                );
+                (BoundEndpoint::Rfc2217(local_addr), Some(task))
             }
             VirtualPortKind::UnixSocket { ref path } => {
                 #[cfg(unix)]

@@ -92,6 +92,17 @@ impl TuiState {
             BrokerEvent::RxData { seq, payload, .. } => {
                 self.push_log(format!("RX seq={} len={}", seq, payload.len()));
             }
+            BrokerEvent::TxData {
+                client_id, payload, ..
+            } => {
+                let text = String::from_utf8_lossy(payload);
+                self.push_log(format!(
+                    "TX client={} len={} data={}",
+                    client_id,
+                    payload.len(),
+                    text.trim_end()
+                ));
+            }
             BrokerEvent::TxAck {
                 client_id,
                 bytes_written,
@@ -99,6 +110,19 @@ impl TuiState {
                 self.push_log(format!(
                     "TX ack client={} bytes={}",
                     client_id, bytes_written
+                ));
+            }
+            BrokerEvent::ControlAck {
+                client_id,
+                baud_rate,
+                dtr,
+                rts,
+                ok,
+                ..
+            } => {
+                self.push_log(format!(
+                    "CTRL client={} baud={} dtr={:?} rts={:?} ok={}",
+                    client_id, baud_rate, dtr, rts, ok
                 ));
             }
             BrokerEvent::VirtualPortAdded { id } => {
