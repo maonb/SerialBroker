@@ -1,0 +1,101 @@
+.TH SERIALBROKER 1 "December 2026" "SerialBroker 0.1.6" "User Commands"
+.SH NAME
+serialbroker \- high-throughput UART/Serial multiplexer CLI
+.SH SYNOPSIS
+.B serialbroker
+.I COMMAND
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B serialbroker
+is the command-line interface for SerialBroker, a local-first UART/Serial
+multiplexer that allows multiple consumers (humans, scripts, and AI agents)
+to observe and operate a single physical serial port concurrently without
+"device busy" conflicts.
+.PP
+Sessions are protected by an RAII
+.B SessionGuard
+that snapshots POSIX
+.BR termios (3)
+state and cleans up stale PID lockfiles automatically after crashes or
+.BR SIGKILL .
+.SH COMMANDS
+.TP
+.B up \fR[\fB\-\-port\fR \fIPORT\fR] [\fB\-\-baud\fR \fIBAUD\fR] [\fB\-\-mock\fR]
+Attach to a physical serial port (default
+.IR /dev/ttyUSB0
+at
+.IR 115200
+bps) or run a zero-hardware loopback smoke session with
+.BR \-\-mock .
+.TP
+.B list\-ports
+Discover available serial ports on the host system, resolving stable Linux
+.I /dev/serial/by\-id/*
+symlinks and classifying common USB\-to\-UART adapters (FTDI, CP210x, CH340,
+PL2303).
+.TP
+.B doctor \fR[\fB\-\-export\-bundle\fR \fIPATH\fR]
+Run environment, permission, and serial-port diagnostics. When
+.B \-\-export\-bundle
+is specified, writes a JSON diagnostic bundle with sensitive paths and tokens
+automatically redacted.
+.TP
+.B export\-config \fR[\fB\-\-port\fR \fIPORT\fR] [\fB\-\-baud\fR \fIBAUD\fR] [\fB\-\-framing\fR \fIMODE\fR]
+Validate and print a JSON port configuration. Supported framing modes are
+.IR raw ,
+.IR line ,
+.IR cobs ,
+and
+.IR length\-prefix .
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Print help information and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit.
+.SH ENVIRONMENT
+.TP
+.B RUST_LOG
+Controls structured log filtering on stderr (default:
+.IR warn ).
+Example:
+.BR RUST_LOG=broker_core=debug .
+.SH FILES
+.TP
+.I /usr/lib/udev/rules.d/70\-serialbroker.rules
+Default udev rules granting non-root access to common USB\-to\-UART adapters
+via the
+.I dialout
+group and
+.I uaccess
+ACL tag.
+.SH EXAMPLES
+.PP
+Run a zero-hardware loopback test:
+.RS
+.nf
+serialbroker up \-\-port mock0 \-\-baud 115200 \-\-mock
+.fi
+.RE
+.PP
+Discover connected USB serial adapters:
+.RS
+.nf
+serialbroker list\-ports
+.fi
+.RE
+.PP
+Export a redacted diagnostic bundle for bug reports:
+.RS
+.nf
+serialbroker doctor \-\-export\-bundle diag.json
+.fi
+.RE
+.SH SEE ALSO
+.BR serialbroker\-tui (1),
+.BR serialbroker\-gui (1)
+.SH AUTHOR
+MaoNB <nguyenbamao1999@gmail.com> and SerialBroker Contributors.
+.SH LICENSE
+Dual-licensed under MIT or Apache-2.0.

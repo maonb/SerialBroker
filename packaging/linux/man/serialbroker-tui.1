@@ -1,0 +1,52 @@
+.TH SERIALBROKER-TUI 1 "December 2026" "SerialBroker 0.1.6" "User Commands"
+.SH NAME
+serialbroker\-tui \- terminal UI dashboard for SerialBroker
+.SH SYNOPSIS
+.B serialbroker\-tui
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B serialbroker\-tui
+launches an interactive terminal dashboard built with
+.I ratatui
+that connects to the SerialBroker engine to monitor throughput, connection
+state, and live UART traffic in real time.
+.SH OPTIONS
+.TP
+.BI \-\-port " PORT"
+Serial port device path (default:
+.IR /dev/ttyUSB0 ).
+.TP
+.BI \-\-baud " BAUD"
+Baud rate in bits per second (default:
+.IR 115200 ).
+.TP
+.B \-\-mock
+Use the built-in mock serial driver instead of physical hardware.
+.TP
+.BR \-h ", " \-\-help
+Print help information and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit.
+.SH EXAMPLES
+.PP
+Launch the dashboard in mock mode:
+.RS
+.nf
+serialbroker\-tui \-\-mock
+.fi
+.RE
+.PP
+Attach to an ESP32/STM32 adapter at 115200 baud:
+.RS
+.nf
+serialbroker\-tui \-\-port /dev/ttyUSB0 \-\-baud 115200
+.fi
+.RE
+.SH SEE ALSO
+.BR serialbroker (1),
+.BR serialbroker\-gui (1)
+.SH AUTHOR
+MaoNB <nguyenbamao1999@gmail.com> and SerialBroker Contributors.
+.SH LICENSE
+Dual-licensed under MIT or Apache-2.0.

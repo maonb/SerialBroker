@@ -1,0 +1,49 @@
+.TH SERIALBROKER-GUI 1 "December 2026" "SerialBroker 0.1.6" "User Commands"
+.SH NAME
+serialbroker\-gui \- desktop GUI application for SerialBroker
+.SH SYNOPSIS
+.B serialbroker\-gui
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B serialbroker\-gui
+launches the SerialBroker desktop application featuring a full 2D VT100/ANSI
+terminal emulator, OS-aware serial port scanner, saved session profiles,
+persistent virtual ports (TCP loopback, Unix socket, and Unix PTY), packet/event
+inspectors, and local-first security controls.
+.SH OPTIONS
+.TP
+.B \-\-mock
+Enable mock mode for testing without physical serial hardware.
+.TP
+.BI \-\-fps " FPS"
+Target UI frame rate, clamped between 30 and 60 (default:
+.IR 60 ).
+.TP
+.BI \-\-session " NAME"
+Auto-connect to a saved session profile by name on startup.
+.TP
+.BR \-h ", " \-\-help
+Print help information and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/serialbroker/gui.json
+Persisted user settings and saved session profiles (saved atomically with
+mode 0600).
+.SH EXAMPLES
+.PP
+Launch the desktop GUI in zero-hardware mock mode:
+.RS
+.nf
+serialbroker\-gui \-\-mock
+.fi
+.RE
+.SH SEE ALSO
+.BR serialbroker (1),
+.BR serialbroker\-tui (1)
+.SH AUTHOR
+MaoNB <nguyenbamao1999@gmail.com> and SerialBroker Contributors.
+.SH LICENSE
+Dual-licensed under MIT or Apache-2.0.

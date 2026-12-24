@@ -1,7 +1,8 @@
 # SerialBroker udev rules for non-root access to common USB-to-UART adapters
-# Install:
-#   sudo cp packaging/linux/99-serialbroker.rules /etc/udev/rules.d/
-#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# Numbered 70- so TAG+="uaccess" runs before 73-seat-late.rules.
+# Manual install:
+#   sudo cp packaging/linux/70-serialbroker.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty
 
 # FTDI (FT232 / FT2232 / FT4232)
 SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", MODE="0660", GROUP="dialout", TAG+="uaccess"

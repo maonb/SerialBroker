@@ -27,11 +27,11 @@ fi
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps" "$APPDIR/usr/share/doc/serialbroker"
 
-install -m 0755 target/release/broker-cli "$APPDIR/usr/bin/broker-cli"
-install -m 0755 target/release/broker-tui "$APPDIR/usr/bin/broker-tui"
-install -m 0755 target/release/broker-gui "$APPDIR/usr/bin/broker-gui"
+install -m 0755 target/release/serialbroker "$APPDIR/usr/bin/serialbroker"
+install -m 0755 target/release/serialbroker-tui "$APPDIR/usr/bin/serialbroker-tui"
+install -m 0755 target/release/serialbroker-gui "$APPDIR/usr/bin/serialbroker-gui"
 install -m 0644 LICENSE-MIT LICENSE-APACHE NOTICE "$APPDIR/usr/share/doc/serialbroker/"
-install -m 0644 packaging/linux/99-serialbroker.rules "$APPDIR/usr/share/doc/serialbroker/"
+install -m 0644 packaging/linux/70-serialbroker.rules "$APPDIR/usr/share/doc/serialbroker/"
 install -m 0644 packaging/linux/serialbroker.svg "$APPDIR/serialbroker.svg"
 install -m 0644 packaging/linux/serialbroker.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/serialbroker.svg"
 
@@ -40,7 +40,7 @@ cat > "$APPDIR/serialbroker.desktop" <<'EOF'
 Type=Application
 Name=SerialBroker
 Comment=Cross-platform high-throughput serial port multiplexer
-Exec=broker-gui
+Exec=serialbroker-gui
 Icon=serialbroker
 Terminal=false
 Categories=Development;Utility;
@@ -51,7 +51,7 @@ cp "$APPDIR/serialbroker.desktop" "$APPDIR/usr/share/applications/serialbroker.d
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env bash
 HERE="$(dirname "$(readlink -f "$0")")"
-exec "$HERE/usr/bin/broker-gui" "$@"
+exec "$HERE/usr/bin/serialbroker-gui" "$@"
 EOF
 chmod 0755 "$APPDIR/AppRun"
 

@@ -1,0 +1,3 @@
+usr/bin/serialbroker
+usr/bin/serialbroker-tui
+usr/lib/udev/rules.d/70-serialbroker.rules

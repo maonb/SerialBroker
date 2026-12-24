@@ -24,7 +24,11 @@ use ratatui::{
 // ---------------------------------------------------------------------------
 
 #[derive(Parser, Debug)]
-#[command(name = "broker-tui", about = "SerialBroker TUI frontend")]
+#[command(
+    name = "serialbroker-tui",
+    version,
+    about = "SerialBroker terminal UI dashboard"
+)]
 struct Cli {
     /// Serial port device path
     #[arg(long, default_value = "/dev/ttyUSB0")]

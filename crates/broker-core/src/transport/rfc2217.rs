@@ -406,11 +406,21 @@ async fn handle_rfc2217_client(
 
     // Initial Telnet option advertisement
     let init_negotiation = vec![
-        IAC, WILL, OPT_BINARY,
-        IAC, DO, OPT_BINARY,
-        IAC, WILL, OPT_SGA,
-        IAC, DO, OPT_SGA,
-        IAC, WILL, OPT_COM_PORT,
+        IAC,
+        WILL,
+        OPT_BINARY,
+        IAC,
+        DO,
+        OPT_BINARY,
+        IAC,
+        WILL,
+        OPT_SGA,
+        IAC,
+        DO,
+        OPT_SGA,
+        IAC,
+        WILL,
+        OPT_COM_PORT,
     ];
     let _ = out_tx.send(init_negotiation).await;
 
@@ -506,9 +516,8 @@ async fn handle_rfc2217_client(
                             let reply_bytes: Option<Vec<u8>> = match sub_cmd {
                                 SIGNATURE => Some(build_sb_reply(reply_cmd, b"SerialBroker")),
                                 SET_BAUDRATE if args.len() >= 4 => {
-                                    let req_baud = u32::from_be_bytes([
-                                        args[0], args[1], args[2], args[3],
-                                    ]);
+                                    let req_baud =
+                                        u32::from_be_bytes([args[0], args[1], args[2], args[3]]);
                                     if read_only {
                                         Some(build_sb_reply(reply_cmd, &current_baud.to_be_bytes()))
                                     } else {
@@ -523,13 +532,14 @@ async fn handle_rfc2217_client(
                                             },
                                         )
                                         .await;
-                                        let actual = ack.map(|a| a.baud_rate).unwrap_or(current_baud);
+                                        let actual =
+                                            ack.map(|a| a.baud_rate).unwrap_or(current_baud);
                                         current_baud = actual;
                                         Some(build_sb_reply(reply_cmd, &actual.to_be_bytes()))
                                     }
                                 }
-                                SET_DATASIZE | SET_PARITY | SET_STOPSIZE
-                                | SET_LINESTATE_MASK | SET_MODEMSTATE_MASK => {
+                                SET_DATASIZE | SET_PARITY | SET_STOPSIZE | SET_LINESTATE_MASK
+                                | SET_MODEMSTATE_MASK => {
                                     let val = args.first().copied().unwrap_or(0);
                                     Some(build_sb_reply(reply_cmd, &[val]))
                                 }
@@ -548,11 +558,13 @@ async fn handle_rfc2217_client(
                                                         &handle,
                                                         &pending,
                                                         &req_counter,
-                                                        |request_id| BrokerCommand::SetControlLines {
-                                                            client_id,
-                                                            request_id,
-                                                            dtr: None,
-                                                            rts: None,
+                                                        |request_id| {
+                                                            BrokerCommand::SetControlLines {
+                                                                client_id,
+                                                                request_id,
+                                                                dtr: None,
+                                                                rts: None,
+                                                            }
                                                         },
                                                     )
                                                     .await;
@@ -574,14 +586,17 @@ async fn handle_rfc2217_client(
                                                     );
                                                 } else {
                                                     deferred_dtr_on = None;
-                                                    let req_id = req_counter.fetch_add(1, Ordering::Relaxed);
+                                                    let req_id =
+                                                        req_counter.fetch_add(1, Ordering::Relaxed);
                                                     let _ = handle
-                                                        .send_command(BrokerCommand::SetControlLines {
-                                                            client_id,
-                                                            request_id: req_id,
-                                                            dtr: Some(level),
-                                                            rts: None,
-                                                        })
+                                                        .send_command(
+                                                            BrokerCommand::SetControlLines {
+                                                                client_id,
+                                                                request_id: req_id,
+                                                                dtr: Some(level),
+                                                                rts: None,
+                                                            },
+                                                        )
                                                         .await;
                                                 }
                                                 Some(build_sb_reply(reply_cmd, &[val]))
@@ -600,23 +615,26 @@ async fn handle_rfc2217_client(
                                                     },
                                                 )
                                                 .await;
-                                                let code = if ack.and_then(|a| a.rts).unwrap_or(false) {
-                                                    11
-                                                } else {
-                                                    12
-                                                };
+                                                let code =
+                                                    if ack.and_then(|a| a.rts).unwrap_or(false) {
+                                                        11
+                                                    } else {
+                                                        12
+                                                    };
                                                 Some(build_sb_reply(reply_cmd, &[code]))
                                             }
                                             // Set RTS ON / OFF (flush deferred DTR=ON atomically with RTS=OFF)
                                             11 | 12 => {
                                                 let level = val == 11;
                                                 tracked_rts = level;
-                                                let dtr_update = if !level && deferred_dtr_on.take().is_some() {
-                                                    Some(true)
-                                                } else {
-                                                    None
-                                                };
-                                                let req_id = req_counter.fetch_add(1, Ordering::Relaxed);
+                                                let dtr_update =
+                                                    if !level && deferred_dtr_on.take().is_some() {
+                                                        Some(true)
+                                                    } else {
+                                                        None
+                                                    };
+                                                let req_id =
+                                                    req_counter.fetch_add(1, Ordering::Relaxed);
                                                 let _ = handle
                                                     .send_command(BrokerCommand::SetControlLines {
                                                         client_id,
@@ -720,7 +738,10 @@ mod tests {
     fn escape_and_parse_iac_roundtrip() {
         let raw = [0x01u8, 0xFF, 0x02, 0xFF, 0xFF, 0x03];
         let escaped = escape_iac(&raw);
-        assert_eq!(escaped, [0x01, 0xFF, 0xFF, 0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0x03]);
+        assert_eq!(
+            escaped,
+            [0x01, 0xFF, 0xFF, 0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0x03]
+        );
 
         let mut parser = TelnetParser::new();
         let mut items = Vec::new();
@@ -777,7 +798,9 @@ mod tests {
             .await
             .expect("baud ack timeout")
             .expect("baud ack read");
-        assert!(buf[..n].windows(4).any(|w| w == [IAC, SB, OPT_COM_PORT, 101]));
+        assert!(buf[..n]
+            .windows(4)
+            .any(|w| w == [IAC, SB, OPT_COM_PORT, 101]));
         assert_eq!(mock_handle.baud_rate(), 460_800);
 
         // SET_CONTROL DTR ON (8)

@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 description = "Desktop GUI frontend for SerialBroker"
 
+[[bin]]
+name = "serialbroker-gui"
+path = "src/main.rs"
+
 [dependencies]
 arboard = { version = "3", default-features = false }
 broker-core.workspace = true

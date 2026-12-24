@@ -158,10 +158,7 @@ impl TermCell {
     }
 
     fn is_default_blank(&self) -> bool {
-        self.ch == ' '
-            && self.bg == egui::Color32::TRANSPARENT
-            && !self.inverse
-            && !self.underline
+        self.ch == ' ' && self.bg == egui::Color32::TRANSPARENT && !self.inverse && !self.underline
     }
 
     fn effective_colors(&self) -> (egui::Color32, egui::Color32) {
@@ -345,7 +342,8 @@ impl ScreenGrid {
                     push_scrollback_row(sb, &removed);
                 }
             }
-            self.cells.insert(bottom, vec![TermCell::blank(bg); self.cols]);
+            self.cells
+                .insert(bottom, vec![TermCell::blank(bg); self.cols]);
         }
     }
 
@@ -479,7 +477,8 @@ impl TerminalBuffer {
         if (new_rows, new_cols) == (self.primary.rows, self.primary.cols) {
             return;
         }
-        self.primary.resize(new_rows, new_cols, Some(&mut self.lines));
+        self.primary
+            .resize(new_rows, new_cols, Some(&mut self.lines));
         self.alternate.resize(new_rows, new_cols, None);
     }
 
@@ -1485,7 +1484,8 @@ impl TerminalBuffer {
                     let count = n.min(s.scroll_bottom - s.cursor_row + 1);
                     for _ in 0..count {
                         s.cells.remove(s.scroll_bottom);
-                        s.cells.insert(s.cursor_row, vec![TermCell::blank(bg); s.cols]);
+                        s.cells
+                            .insert(s.cursor_row, vec![TermCell::blank(bg); s.cols]);
                     }
                 }
                 s.cursor_col = 0;
@@ -1764,7 +1764,11 @@ fn xterm_256_color(idx: u8) -> egui::Color32 {
             let g_idx = (n / 6) % 6;
             let b_idx = n % 6;
             let lut = [0u8, 95, 135, 175, 215, 255];
-            egui::Color32::from_rgb(lut[r_idx as usize], lut[g_idx as usize], lut[b_idx as usize])
+            egui::Color32::from_rgb(
+                lut[r_idx as usize],
+                lut[g_idx as usize],
+                lut[b_idx as usize],
+            )
         }
         232..=255 => {
             let gray = 8 + (idx - 232) * 10;
@@ -1961,12 +1965,36 @@ pub fn encode_terminal_event_with_mode(
                 egui::Key::Backspace => Some(&[0x7F]),
                 egui::Key::Tab => Some(b"\t"),
                 egui::Key::Escape => Some(&[0x1B]),
-                egui::Key::ArrowUp => Some(if application_cursor_keys { b"\x1bOA" } else { b"\x1b[A" }),
-                egui::Key::ArrowDown => Some(if application_cursor_keys { b"\x1bOB" } else { b"\x1b[B" }),
-                egui::Key::ArrowRight => Some(if application_cursor_keys { b"\x1bOC" } else { b"\x1b[C" }),
-                egui::Key::ArrowLeft => Some(if application_cursor_keys { b"\x1bOD" } else { b"\x1b[D" }),
-                egui::Key::Home => Some(if application_cursor_keys { b"\x1bOH" } else { b"\x1b[H" }),
-                egui::Key::End => Some(if application_cursor_keys { b"\x1bOF" } else { b"\x1b[F" }),
+                egui::Key::ArrowUp => Some(if application_cursor_keys {
+                    b"\x1bOA"
+                } else {
+                    b"\x1b[A"
+                }),
+                egui::Key::ArrowDown => Some(if application_cursor_keys {
+                    b"\x1bOB"
+                } else {
+                    b"\x1b[B"
+                }),
+                egui::Key::ArrowRight => Some(if application_cursor_keys {
+                    b"\x1bOC"
+                } else {
+                    b"\x1b[C"
+                }),
+                egui::Key::ArrowLeft => Some(if application_cursor_keys {
+                    b"\x1bOD"
+                } else {
+                    b"\x1b[D"
+                }),
+                egui::Key::Home => Some(if application_cursor_keys {
+                    b"\x1bOH"
+                } else {
+                    b"\x1b[H"
+                }),
+                egui::Key::End => Some(if application_cursor_keys {
+                    b"\x1bOF"
+                } else {
+                    b"\x1b[F"
+                }),
                 egui::Key::Delete => Some(b"\x1b[3~"),
                 egui::Key::PageUp => Some(b"\x1b[5~"),
                 egui::Key::PageDown => Some(b"\x1b[6~"),
@@ -2381,7 +2409,10 @@ mod tests {
 
         // Insert/delete chars on row 2
         term.push_bytes(b"\x1b[2;1H\x1b[2@XX\x1b[2;4H\x1b[1P");
-        assert_eq!(term.row_chars(1).into_iter().collect::<String>(), "XXtp_new");
+        assert_eq!(
+            term.row_chars(1).into_iter().collect::<String>(),
+            "XXtp_new"
+        );
     }
 
     #[test]
@@ -2441,7 +2472,9 @@ mod tests {
         term.resize(10, 40);
 
         // Chip blasts a 250-char single line without newlines (e.g. long JSON / debug stream)
-        let long_line: String = (0..250).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let long_line: String = (0..250)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
         term.push_bytes(long_line.as_bytes());
         assert_eq!(term.line_count(), 1);
         assert_eq!(term.row_len(0), 250);

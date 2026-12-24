@@ -781,7 +781,8 @@ impl SerialBrokerApp {
                 if bytes.is_empty() {
                     return;
                 }
-                let local_echo = self.current_profile().local_echo && self.send_mode != SendMode::Hex;
+                let local_echo =
+                    self.current_profile().local_echo && self.send_mode != SendMode::Hex;
                 match self
                     .session
                     .send_raw_bytes_as(CLIENT_ID_GUI_SEND_BAR, &bytes, local_echo)
@@ -825,7 +826,8 @@ impl SerialBrokerApp {
         }
         match encode_send_payload(&self.send_input, self.send_mode, self.send_line_ending) {
             Ok(bytes) if !bytes.is_empty() => {
-                let local_echo = self.current_profile().local_echo && self.send_mode != SendMode::Hex;
+                let local_echo =
+                    self.current_profile().local_echo && self.send_mode != SendMode::Hex;
                 if let Err(e) =
                     self.session
                         .send_raw_bytes_as(CLIENT_ID_GUI_SEND_BAR, &bytes, local_echo)
@@ -1212,8 +1214,7 @@ impl SerialBrokerApp {
                 triggered = Some(GuiCommand::ToggleDock);
             } else if ctrl && !shift && i.key_pressed(egui::Key::Comma) {
                 triggered = Some(GuiCommand::OpenSettings);
-            } else if ctrl && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
-            {
+            } else if ctrl && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
                 triggered = Some(GuiCommand::ZoomIn);
             } else if ctrl && !shift && i.key_pressed(egui::Key::Minus) {
                 triggered = Some(GuiCommand::ZoomOut);

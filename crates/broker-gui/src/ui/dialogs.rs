@@ -354,7 +354,11 @@ fn render_vport_editor(
                         ui.radio_value(transport, VportTransportKind::Pty, "PTY (Serial)");
                     }
                     ui.radio_value(transport, VportTransportKind::Tcp, "TCP Loopback");
-                    ui.radio_value(transport, VportTransportKind::Rfc2217, "RFC2217 (ESP32 Flash)");
+                    ui.radio_value(
+                        transport,
+                        VportTransportKind::Rfc2217,
+                        "RFC2217 (ESP32 Flash)",
+                    );
                     if cfg!(unix) {
                         ui.radio_value(transport, VportTransportKind::UnixSocket, "Unix Socket");
                     }
@@ -438,7 +442,10 @@ fn render_vport_editor(
                 ui.checkbox(&mut draft.auto_activate, "Auto-activate on connect ★");
                 ui.end_row();
 
-                if !matches!(transport, VportTransportKind::Pty | VportTransportKind::Rfc2217) {
+                if !matches!(
+                    transport,
+                    VportTransportKind::Pty | VportTransportKind::Rfc2217
+                ) {
                     ui.label("Session Token (opt):");
                     ui.add(egui::TextEdit::singleline(token_input).password(true));
                     ui.end_row();

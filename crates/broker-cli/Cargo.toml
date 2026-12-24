@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "CLI and TUI frontend for SerialBroker"
+description = "Command-line interface frontend for SerialBroker"
+
+[[bin]]
+name = "serialbroker"
+path = "src/main.rs"
 
 [dependencies]
 broker-core.workspace = true

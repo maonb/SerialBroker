@@ -174,7 +174,7 @@ pub fn build_argv(action: &PrivilegedAction, user: &str) -> Result<Vec<OsString>
                 OsString::from("-m"),
                 OsString::from("0644"),
                 rule_src.as_os_str().to_os_string(),
-                OsString::from("/etc/udev/rules.d/99-serialbroker.rules"),
+                OsString::from("/etc/udev/rules.d/70-serialbroker.rules"),
             ])
         }
     }

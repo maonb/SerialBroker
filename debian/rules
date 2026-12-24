@@ -1,0 +1,36 @@
+#!/usr/bin/make -f
+export DH_VERBOSE = 1
+export CARGO_HOME = $(CURDIR)/debian/.cargo-home
+export CARGO_PROFILE_RELEASE_STRIP = false
+export CARGO_PROFILE_RELEASE_DEBUG = 2
+
+CARGO_OFFLINE := $(if $(wildcard $(CURDIR)/vendor),--offline,)
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	mkdir -p $(CARGO_HOME)
+	if [ -d "$(CURDIR)/vendor" ]; then \
+		printf '[source.crates-io]\nreplace-with = "vendored-sources"\n\n[source.vendored-sources]\ndirectory = "vendor"\n' > $(CARGO_HOME)/config.toml; \
+	fi
+
+override_dh_auto_build:
+	cargo build --release --locked $(CARGO_OFFLINE) -p broker-cli -p broker-tui -p broker-gui
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	cargo test --locked $(CARGO_OFFLINE) -p broker-core -p broker-cli -p broker-tui
+endif
+
+override_dh_auto_install:
+	install -D -m 0755 target/release/serialbroker     debian/tmp/usr/bin/serialbroker
+	install -D -m 0755 target/release/serialbroker-tui debian/tmp/usr/bin/serialbroker-tui
+	install -D -m 0755 target/release/serialbroker-gui debian/tmp/usr/bin/serialbroker-gui
+	install -D -m 0644 packaging/linux/70-serialbroker.rules debian/tmp/usr/lib/udev/rules.d/70-serialbroker.rules
+	install -D -m 0644 packaging/linux/serialbroker.desktop  debian/tmp/usr/share/applications/serialbroker.desktop
+	install -D -m 0644 packaging/linux/serialbroker.svg      debian/tmp/usr/share/icons/hicolor/scalable/apps/serialbroker.svg
+
+override_dh_auto_clean:
+	rm -rf target $(CARGO_HOME)
+	dh_auto_clean

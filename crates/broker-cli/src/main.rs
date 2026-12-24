@@ -27,8 +27,8 @@ static LOCK_COUNTER: AtomicU32 = AtomicU32::new(0);
 #[command(
     name = "serialbroker",
     version,
-    about = "SerialBroker worker app & QA stream (Stream #2)",
-    long_about = "Operator CLI for the SerialBroker serial bridge. Talks exclusively through the frozen v1.0 broker-core contract."
+    about = "Cross-platform high-throughput UART/Serial multiplexer CLI",
+    long_about = "Operator CLI for SerialBroker. Lets humans, scripts, and AI agents share a single physical serial port safely via the frozen v1.0 broker-core contract."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -333,9 +333,12 @@ async fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
-            let mut stderr = std::io::stderr();
-            let _ = std::io::Write::write_all(&mut stderr, err.to_string().as_bytes());
-            return ExitCode::FAILURE;
+            let _ = err.print();
+            return if err.exit_code() == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
         }
     };
 

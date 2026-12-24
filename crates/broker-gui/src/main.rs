@@ -16,7 +16,11 @@ use eframe::egui;
 
 /// Command-line arguments for SerialBroker GUI.
 #[derive(Parser, Debug)]
-#[command(name = "serialbroker-gui", about = "SerialBroker GUI Application")]
+#[command(
+    name = "serialbroker-gui",
+    version,
+    about = "SerialBroker desktop GUI application"
+)]
 struct Cli {
     /// Enable mock mode for testing without hardware.
     #[arg(long)]

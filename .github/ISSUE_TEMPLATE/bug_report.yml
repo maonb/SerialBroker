@@ -30,15 +30,15 @@ body:
       label: Steps to Reproduce
       description: Exact CLI/TUI/GUI flags and steps to reproduce.
       placeholder: |
-        1. Run `broker-cli up --port /dev/ttyUSB0 --baud 115200`
+        1. Run `serialbroker up --port /dev/ttyUSB0 --baud 115200`
         2. ...
     validations:
       required: true
   - type: textarea
     id: diagnostics
     attributes:
-      label: Diagnostic Bundle (`broker-cli doctor --export-bundle`)
+      label: Diagnostic Bundle (`serialbroker doctor --export-bundle`)
       description: |
-        Run `broker-cli doctor --export-bundle diag.json` and paste relevant redacted output.
+        Run `serialbroker doctor --export-bundle diag.json` and paste relevant redacted output.
         (Sensitive `AUTH` / `token=` strings are automatically redacted.)
       render: json

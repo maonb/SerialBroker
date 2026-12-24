@@ -27,19 +27,19 @@
 
       <Component Id="CmpBrokerCli" Guid="B2C3D4E5-F6A7-8901-BCDE-F12345678901">
         <File Id="FilBrokerCli"
-              Source="..\..\target\release\broker-cli.exe"
+              Source="..\..\target\release\serialbroker.exe"
               KeyPath="yes" />
       </Component>
 
       <Component Id="CmpBrokerTui" Guid="C3D4E5F6-A7B8-9012-CDEF-123456789012">
         <File Id="FilBrokerTui"
-              Source="..\..\target\release\broker-tui.exe"
+              Source="..\..\target\release\serialbroker-tui.exe"
               KeyPath="yes" />
       </Component>
 
       <Component Id="CmpBrokerGui" Guid="D4E5F6A7-B8C9-0123-DEF1-234567890123">
         <File Id="FilBrokerGui"
-              Source="..\..\target\release\broker-gui.exe"
+              Source="..\..\target\release\serialbroker-gui.exe"
               KeyPath="yes" />
       </Component>
 

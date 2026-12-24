@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 description = "Terminal UI dashboard frontend for SerialBroker"
 
+[[bin]]
+name = "serialbroker-tui"
+path = "src/main.rs"
+
 [dependencies]
 broker-core.workspace = true
 clap.workspace = true

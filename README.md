@@ -1,6 +1,7 @@
 # SerialBroker
 
-[![Release](https://img.shields.io/github/v/release/maonb0/SerialBroker)](https://github.com/maonb0/SerialBroker/releases)
+[![CI](https://github.com/maonb/SerialBroker/actions/workflows/ci.yml/badge.svg)](https://github.com/maonb/SerialBroker/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/maonb/SerialBroker)](https://github.com/maonb/SerialBroker/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#licensing)
 [![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 
@@ -33,7 +34,7 @@ The result is true human–AI pair development for embedded products: the AI can
 
 **SerialBroker** is a cross-platform, zero-footprint, high-throughput UART/Serial multiplexer that lets multiple consumers — humans, scripts, and AI agents — read and write a single physical serial port simultaneously.
 
-- **Three frontends, one core** — CLI (`broker-cli`), TUI (`broker-tui`), and Desktop GUI (`broker-gui`) communicate with the engine exclusively through a frozen `BrokerCommand` / `BrokerEvent` protocol.
+- **Three frontends, one core** — CLI (`serialbroker`), TUI (`serialbroker-tui`), and Desktop GUI (`serialbroker-gui`) communicate with the engine exclusively through a frozen `BrokerCommand` / `BrokerEvent` protocol.
 - **Fan-out architecture** — a single serial session is broadcast to unlimited concurrent readers via zero-copy `bytes::Bytes` with bounded channels and explicit backpressure.
 - **Clean teardown after `SIGKILL`** — `SessionGuard` (RAII) snapshots `termios` state and PID lockfiles; stale resources are auto-cleaned on the next launch. Chaos-tested with `kill -9`.
 - **Zero hardware required for development** — `MockSerialDriver` simulates baud rates, noise, and disconnects so every feature is testable without physical devices.
@@ -50,7 +51,7 @@ The result is true human–AI pair development for embedded products: the AI can
 | Sustained throughput (5 concurrent readers) | ≥ 3 Mbps | **407.45 Mbps** | ✅ |
 | Fan-out latency p99 (5 readers) | < 2 ms (2 000 µs) | **65 µs** | ✅ |
 | Slow-reader isolation (fast readers) | No degradation | **389.64 Mbps**, 82 µs p99 | ✅ |
-| `broker-cli` release binary size | < 5 MB | **~1.98 MiB** (2 073 336 bytes) | ✅ |
+| `serialbroker` CLI release binary size | < 5 MB | **~1.98 MiB** (2 073 336 bytes) | ✅ |
 | `SIGKILL` chaos recovery (0 orphans) | 100 % clean teardown | **4/4 passed**, 0 orphan resources | ✅ |
 | Workspace test suite | All pass | **147 passed**, 0 failed | ✅ |
 | Real hardware HIL probe (CH340 `1a86:7523`) | Open / close / teardown | **1 passed** | ✅ |
@@ -95,9 +96,39 @@ The result is true human–AI pair development for embedded products: the AI can
 
 ---
 
+## How SerialBroker Compares
+
+| Feature | SerialBroker | `minicom` / `picocom` / `tio` | `socat` | `ser2net` |
+|---|:---:|:---:|:---:|:---:|
+| Multiple concurrent readers on 1 UART | ✅ Fan-out | ❌ Single owner | ❌ 1-to-1 | ⚠️ Limited |
+| Safe `read_only` mode for AI / observers | ✅ | ❌ | ❌ | ❌ |
+| Slow-reader isolation (bounded backpressure) | ✅ | N/A | ❌ | ❌ |
+| Auto `termios` + lock recovery after `kill -9` | ✅ RAII | ❌ Stale lock | ❌ | ⚠️ |
+| Built-in CLI + TUI + 2D VT100 Desktop GUI | ✅ | TUI/CLI only | CLI only | Daemon only |
+| Local-first security (`127.0.0.1`, `0700`, token) | ✅ | Local TTY | Manual | Network daemon |
+
+---
+
 ## Quick Start
 
-### Zero Hardware (Mock Mode)
+### Installed Binaries (APT / `.deb`)
+
+```bash
+# Discover connected USB-to-UART adapters
+serialbroker list-ports
+
+# Run zero-hardware loopback smoke test
+serialbroker up --port mock0 --baud 115200 --mock
+
+# Launch TUI dashboard or Desktop GUI
+serialbroker-tui --mock
+serialbroker-gui --mock
+
+# Run diagnostics and export a redacted bundle
+serialbroker doctor --export-bundle diag.json
+```
+
+### From Source (Cargo)
 
 ```bash
 # Start a mock serial session
@@ -110,30 +141,40 @@ cargo run -p broker-tui -- --mock
 cargo run -p broker-gui -- --mock
 ```
 
-### Real Serial Port
-
-```bash
-# List available serial ports
-cargo run -p broker-cli -- list-ports
-
-# Run diagnostics and export a redacted bundle
-cargo run -p broker-cli -- doctor --export-bundle diag.json
-
-# Export current configuration
-cargo run -p broker-cli -- export-config
-```
-
 ---
 
 ## Installation
 
-### Linux
+### Ubuntu / Debian (APT Repository — `amd64` & `arm64`)
+
+```bash
+curl -fsSL https://maonb.github.io/SerialBroker/serialbroker.gpg \
+  | sudo tee /usr/share/keyrings/serialbroker.gpg >/dev/null
+
+cat <<'EOF' | sudo tee /etc/apt/sources.list.d/serialbroker.sources >/dev/null
+Types: deb
+URIs: https://maonb.github.io/SerialBroker
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/serialbroker.gpg
+EOF
+
+sudo apt-get update
+sudo apt-get install -y serialbroker
+```
+
+### Linux (Direct `.deb` / Static Binary)
+
+```bash
+# Direct .deb install from GitHub Releases
+sudo apt-get install -y ./serialbroker_*_amd64.deb
+```
 
 | Package | Notes |
 |---|---|
-| `.deb` | Standard Debian/Ubuntu package (bundles `broker-cli`, `broker-tui`, `broker-gui`, `.desktop` launcher, icon, and `udev` rules) |
-| Static `musl` binary | No glibc dependency; runs on any x86_64 Linux |
-| `99-serialbroker.rules` | `udev` rules template — install to `/etc/udev/rules.d/` for non-root serial access |
+| `.deb` (`amd64` / `arm64`) | Standard Debian/Ubuntu package (bundles `serialbroker`, `serialbroker-tui`, `serialbroker-gui`, manpages, `.desktop` launcher, icon, and `/usr/lib/udev/rules.d/70-serialbroker.rules`) |
+| Static `musl` binary | No glibc dependency; runs on any `x86_64` Linux |
+| `70-serialbroker.rules` | `udev` rules (numbered `< 73` so `TAG+="uaccess"` grants seamless non-root USB-to-UART access) |
 
 ### macOS
 
@@ -171,6 +212,7 @@ SerialBroker is designed as a **local-only tool**. It never binds to `0.0.0.0` o
 | [`docs/ADRS.md`](docs/ADRS.md) | Architecture Decision Records — rationale behind key design choices |
 | [`docs/WINDOWS_COM0COM.md`](docs/WINDOWS_COM0COM.md) | Windows `com0com` virtual port integration guide |
 | [`docs/SOAK_AND_RELEASE_CHECKLIST.md`](docs/SOAK_AND_RELEASE_CHECKLIST.md) | 72-hour soak test procedure and release readiness checklist |
+| [`docs/APT_AND_PPA_PUBLISHING.md`](docs/APT_AND_PPA_PUBLISHING.md) | Publishing guide for GitHub Pages APT repo, Launchpad PPA, and Debian/Ubuntu Universe |
 
 ---
 

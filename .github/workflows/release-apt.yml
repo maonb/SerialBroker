@@ -1,0 +1,236 @@
+name: Release & APT Repository
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-apt"
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-deb:
+    name: Build .deb (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libudev-dev libgtk-3-dev libx11-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libgl-dev libwayland-dev \
+            lintian desktop-file-utils
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build .deb package
+        run: ./packaging/linux/build-deb.sh --arch "${{ matrix.arch }}"
+
+      - name: Verify package with lintian
+        run: |
+          DEB_FILE="$(ls dist/serialbroker_*_${{ matrix.arch }}.deb | head -n1)"
+          lintian --fail-on error "$DEB_FILE"
+
+      - name: Upload .deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: |
+            dist/serialbroker_*_${{ matrix.arch }}.deb
+            dist/serialbroker_*_${{ matrix.arch }}.deb.sha256
+
+  build-static-musl:
+    name: Build static musl CLI (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static serialbroker CLI
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p broker-cli
+          VERSION="$(grep -m1 '^version = ' Cargo.toml | sed 's/^version = "\(.*\)"/\1/')"
+          mkdir -p dist/musl_stage
+          install -m 0755 target/x86_64-unknown-linux-musl/release/serialbroker dist/musl_stage/serialbroker
+          install -m 0644 LICENSE-MIT LICENSE-APACHE NOTICE packaging/linux/70-serialbroker.rules dist/musl_stage/
+          tar -C dist/musl_stage -czf "dist/serialbroker-cli-${VERSION}-x86_64-linux-musl.tar.gz" .
+          (cd dist && sha256sum "serialbroker-cli-${VERSION}-x86_64-linux-musl.tar.gz" > "serialbroker-cli-${VERSION}-x86_64-linux-musl.tar.gz.sha256")
+
+      - name: Upload musl artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: musl-x86_64
+          path: |
+            dist/serialbroker-cli-*-x86_64-linux-musl.tar.gz
+            dist/serialbroker-cli-*-x86_64-linux-musl.tar.gz.sha256
+
+  publish-github-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-deb, build-static-musl]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "SerialBroker ${TAG}" \
+              --generate-notes
+          fi
+
+  publish-apt-repo:
+    name: Build & Deploy APT Repository (GitHub Pages)
+    needs: [build-deb]
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: incoming-debs
+          merge-multiple: true
+
+      - name: Install APT repo tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils gnupg
+
+      - name: Build APT repository tree
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          REPO_DIR="apt-site"
+          mkdir -p "$REPO_DIR/pool/main/s/serialbroker"
+          mkdir -p "$REPO_DIR/dists/stable/main/binary-amd64"
+          mkdir -p "$REPO_DIR/dists/stable/main/binary-arm64"
+
+          cp incoming-debs/*.deb "$REPO_DIR/pool/main/s/serialbroker/"
+
+          (
+            cd "$REPO_DIR"
+            dpkg-scanpackages --arch amd64 pool/main > dists/stable/main/binary-amd64/Packages
+            gzip -9nc dists/stable/main/binary-amd64/Packages > dists/stable/main/binary-amd64/Packages.gz
+
+            dpkg-scanpackages --arch arm64 pool/main > dists/stable/main/binary-arm64/Packages
+            gzip -9nc dists/stable/main/binary-arm64/Packages > dists/stable/main/binary-arm64/Packages.gz
+
+            apt-ftparchive \
+              -o APT::FTPArchive::Release::Origin="SerialBroker" \
+              -o APT::FTPArchive::Release::Label="SerialBroker APT Repository" \
+              -o APT::FTPArchive::Release::Suite="stable" \
+              -o APT::FTPArchive::Release::Codename="stable" \
+              -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+              -o APT::FTPArchive::Release::Components="main" \
+              -o APT::FTPArchive::Release::Description="Official APT repository for SerialBroker" \
+              release dists/stable > dists/stable/Release
+          )
+
+          if [[ -n "${APT_GPG_PRIVATE_KEY:-}" ]]; then
+            echo "Signing APT Release metadata with GPG..."
+            printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+            KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/ {print $5; exit}')"
+            gpg --armor --export "$KEY_ID" > "$REPO_DIR/serialbroker.asc"
+            gpg --dearmor -o "$REPO_DIR/serialbroker.gpg" "$REPO_DIR/serialbroker.asc"
+
+            GPG_OPTS=(--batch --yes --digest-algo SHA256 -u "$KEY_ID")
+            if [[ -n "${APT_GPG_PASSPHRASE:-}" ]]; then
+              GPG_OPTS+=(--pinentry-mode loopback --passphrase "$APT_GPG_PASSPHRASE")
+            fi
+
+            gpg "${GPG_OPTS[@]}" -abs -o "$REPO_DIR/dists/stable/Release.gpg" "$REPO_DIR/dists/stable/Release"
+            gpg "${GPG_OPTS[@]}" --clearsign -o "$REPO_DIR/dists/stable/InRelease" "$REPO_DIR/dists/stable/Release"
+          else
+            echo "::warning::APT_GPG_PRIVATE_KEY secret is not configured. Published APT repo is unsigned."
+          fi
+
+          cat > "$REPO_DIR/index.html" <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>SerialBroker APT Repository</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.6; color: #1f2328; }
+              pre { background: #f6f8fa; padding: 1rem; border-radius: 8px; overflow-x: auto; border: 1px solid #d0d7de; }
+              code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+            </style>
+          </head>
+          <body>
+            <h1>SerialBroker APT Repository</h1>
+            <p>Install <strong>SerialBroker</strong> on Ubuntu / Debian (<code>amd64</code> &amp; <code>arm64</code>):</p>
+            <pre><code>curl -fsSL https://maonb.github.io/SerialBroker/serialbroker.gpg \
+            | sudo tee /usr/share/keyrings/serialbroker.gpg &gt;/dev/null
+
+          cat &lt;&lt;EOF | sudo tee /etc/apt/sources.list.d/serialbroker.sources &gt;/dev/null
+          Types: deb
+          URIs: https://maonb.github.io/SerialBroker
+          Suites: stable
+          Components: main
+          Signed-By: /usr/share/keyrings/serialbroker.gpg
+          EOF
+
+          sudo apt-get update
+          sudo apt-get install -y serialbroker</code></pre>
+            <p>Source code &amp; releases: <a href="https://github.com/maonb/SerialBroker">github.com/maonb/SerialBroker</a></p>
+          </body>
+          </html>
+          HTML
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: apt-site
+
+      - name: Deploy APT repository to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

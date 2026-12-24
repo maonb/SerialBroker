@@ -243,7 +243,7 @@ fn render_sessions_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
     }
     if let Some(cli) = action_copy_cli {
         ui.ctx().copy_text(cli);
-        app.toasts.info("Copied broker-cli command");
+        app.toasts.info("Copied serialbroker CLI command");
     }
 }
 

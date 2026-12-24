@@ -218,8 +218,11 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
     let font_id = egui::FontId::monospace(font_size);
     let (char_width, row_height) = ui.fonts(|f| {
         let sample = ['M', '0', 'a', '_'];
-        let avg_w: f32 =
-            sample.iter().map(|&c| f.glyph_width(&font_id, c)).sum::<f32>() / sample.len() as f32;
+        let avg_w: f32 = sample
+            .iter()
+            .map(|&c| f.glyph_width(&font_id, c))
+            .sum::<f32>()
+            / sample.len() as f32;
         (avg_w.max(1.0), f.row_height(&font_id).max(font_size))
     });
     let total_logical_rows = app.session.terminal.line_count().max(1);
@@ -234,8 +237,8 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         + ui.spacing().scroll.bar_inner_margin
         + ui.spacing().scroll.bar_outer_margin;
     let estimated_inner_w = (ui.available_width() - 16.0 - scrollbar_reserve - 4.0).max(char_width);
-    let view_cols = ((estimated_inner_w / char_width).floor() as usize)
-        .clamp(MIN_TERM_COLS, MAX_TERM_COLS);
+    let view_cols =
+        ((estimated_inner_w / char_width).floor() as usize).clamp(MIN_TERM_COLS, MAX_TERM_COLS);
 
     // Compact terminal header bar (never overlaps UART text)
     ui.horizontal(|ui| {
@@ -377,8 +380,8 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
     if term_rect.width() > char_width * (MIN_TERM_COLS as f32)
         && term_rect.height() > row_height * (MIN_TERM_ROWS as f32)
     {
-        let fit_cols = ((term_rect.width() / char_width).floor() as usize)
-            .clamp(MIN_TERM_COLS, MAX_TERM_COLS);
+        let fit_cols =
+            ((term_rect.width() / char_width).floor() as usize).clamp(MIN_TERM_COLS, MAX_TERM_COLS);
         let fit_rows = ((term_rect.height() / row_height).floor() as usize)
             .clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
         if (fit_rows, fit_cols) != app.session.terminal.size() {

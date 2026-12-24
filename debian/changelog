@@ -1,0 +1,11 @@
+serialbroker (0.1.6-1) unstable; urgency=medium
+
+  * Initial Debian/Ubuntu packaging release.
+  * Standardize binary names to serialbroker, serialbroker-tui, and
+    serialbroker-gui to avoid /usr/bin namespace collisions.
+  * Install udev rules at /usr/lib/udev/rules.d/70-serialbroker.rules so
+    TAG+="uaccess" runs prior to 73-seat-late.rules.
+  * Add roff manpages for serialbroker(1), serialbroker-tui(1), and
+    serialbroker-gui(1).
+
+ -- MaoNB <nguyenbamao1999@gmail.com>  Fri, 25 Dec 2026 00:15:00 +0700

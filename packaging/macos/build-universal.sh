@@ -15,7 +15,7 @@ echo "==> Building SerialBroker v${VERSION} for macOS (universal)"
 
 # ── Target triples ───────────────────────────────────────────────────────────
 TARGETS=("aarch64-apple-darwin" "x86_64-apple-darwin")
-BINARIES=("broker-cli" "broker-tui" "broker-gui")
+BINARIES=("serialbroker" "serialbroker-tui" "serialbroker-gui")
 
 DIST_DIR="$REPO_ROOT/dist"
 UNIVERSAL_DIR="$DIST_DIR/macos_universal"

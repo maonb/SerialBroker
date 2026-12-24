@@ -278,10 +278,10 @@ impl SessionProfile {
         }
     }
 
-    /// Copy-pastable `broker-cli` command for this session.
+    /// Copy-pastable `serialbroker` CLI command for this session.
     pub fn to_cli_command(&self) -> String {
         format!(
-            "broker-cli up --port {} --baud {}",
+            "serialbroker up --port {} --baud {}",
             self.effective_port_path(),
             self.baud_rate
         )
