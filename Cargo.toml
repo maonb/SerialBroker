@@ -25,7 +25,7 @@ bytes = { version = "1", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 eframe = "0.31"
-egui = "0.31"
+egui = "0.38"
 libc = "0.2"
 ratatui = "0.29"
 serde = { version = "1", features = ["derive"] }
