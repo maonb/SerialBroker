@@ -1,3 +1,14 @@
+serialbroker (0.1.7-1) unstable; urgency=medium
+
+  * Add RFC 2217 virtual port transport support in broker-core and GUI.
+  * Enhance GUI session editor (custom baud drag-value + presets), bottom
+    send bar (Text/Escaped/Hex modes), DTR/RTS control lines, RX/TX purge,
+    and terminal line wrapping with overflow feedback.
+  * Update TUI event log with TX data and control acknowledgments.
+  * Add GitHub Actions CI & GPG-signed APT repository release workflows.
+
+ -- MaoNB <nguyenbamao1999@gmail.com>  Fri, 25 Dec 2026 09:10:00 +0700
+
 serialbroker (0.1.6-1) unstable; urgency=medium
 
   * Initial Debian/Ubuntu packaging release.

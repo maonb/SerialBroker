@@ -5,25 +5,25 @@ Contract Version: `1.0.0`
 
 ## Table of Contents
 
-1. [CLI Reference (`broker-cli`)](#1-cli-reference-broker-cli)
-2. [TUI Dashboard (`broker-tui`)](#2-tui-dashboard-broker-tui)
-3. [Desktop GUI (`broker-gui`)](#3-desktop-gui-broker-gui)
+1. [CLI Reference (`serialbroker`)](#1-cli-reference-serialbroker)
+2. [TUI Dashboard (`serialbroker-tui`)](#2-tui-dashboard-serialbroker-tui)
+3. [Desktop GUI (`serialbroker-gui`)](#3-desktop-gui-serialbroker-gui)
 4. [Wire Framing Modes](#4-wire-framing-modes)
 5. [Local IPC Virtual Ports](#5-local-ipc-virtual-ports)
 6. [Ephemeral Lifecycle & Structured Logging](#6-ephemeral-lifecycle--structured-logging)
 
 ---
 
-## 1. CLI Reference (`broker-cli`)
+## 1. CLI Reference (`serialbroker`)
 
-The `broker-cli` binary is the operator-facing command-line interface for SerialBroker. It communicates exclusively through the frozen v1.0 `broker-core` contract.
+The `serialbroker` binary (crate `broker-cli`) is the operator-facing command-line interface for SerialBroker. It communicates exclusively through the frozen v1.0 `broker-core` contract.
 
 ### 1.1 `up` — Start the Broker
 
 Bring the broker up against a physical or mock serial port.
 
 ```
-broker-cli up --port <PORT> --baud <BAUD> [--mock]
+serialbroker up --port <PORT> --baud <BAUD> [--mock]
 ```
 
 | Flag | Default | Description |
@@ -36,10 +36,10 @@ broker-cli up --port <PORT> --baud <BAUD> [--mock]
 
 ```bash
 # Start against a real device
-broker-cli up --port /dev/ttyACM0 --baud 9600
+serialbroker up --port /dev/ttyACM0 --baud 9600
 
 # Zero-hardware loopback smoke test
-broker-cli up --mock
+serialbroker up --mock
 ```
 
 When `--mock` is active the CLI:
@@ -58,7 +58,7 @@ For real hardware, the CLI opens a `TokioSerialTransport`, spawns the engine, an
 Enumerate available serial ports on the host system.
 
 ```
-broker-cli list-ports
+serialbroker list-ports
 ```
 
 Port discovery is platform-aware:
@@ -90,7 +90,7 @@ serialbroker list-ports: contract v1.0.0
 Run the Phase 1 diagnostic checklist and optionally export a diagnostic bundle.
 
 ```
-broker-cli doctor [--export-bundle <PATH>]
+serialbroker doctor [--export-bundle <PATH>]
 ```
 
 | Flag | Description |
@@ -126,7 +126,7 @@ When `--export-bundle` is specified, a JSON file is written containing the full 
 Emit a validated `PortConfig` as pretty-printed JSON.
 
 ```
-broker-cli export-config [--port <PORT>] [--baud <BAUD>] [--framing raw|line|cobs|length-prefix]
+serialbroker export-config [--port <PORT>] [--baud <BAUD>] [--framing raw|line|cobs|length-prefix]
 ```
 
 | Flag | Default | Description |
@@ -138,7 +138,7 @@ broker-cli export-config [--port <PORT>] [--baud <BAUD>] [--framing raw|line|cob
 **Example**
 
 ```bash
-broker-cli export-config --port /dev/ttyUSB1 --baud 19200 --framing length-prefix
+serialbroker export-config --port /dev/ttyUSB1 --baud 19200 --framing length-prefix
 ```
 
 Output:
@@ -171,12 +171,12 @@ The exported JSON is round-trippable: it can be deserialized back into a `PortCo
 
 ---
 
-## 2. TUI Dashboard (`broker-tui`)
+## 2. TUI Dashboard (`serialbroker-tui`)
 
 The terminal user interface provides a real-time, four-panel monitoring dashboard.
 
 ```
-broker-tui --port <PORT> --baud <BAUD> [--mock]
+serialbroker-tui --port <PORT> --baud <BAUD> [--mock]
 ```
 
 | Flag | Default | Description |
@@ -210,12 +210,12 @@ All three keys trigger a graceful shutdown: the engine is stopped, the session l
 
 ---
 
-## 3. Desktop GUI (`broker-gui`)
+## 3. Desktop GUI (`serialbroker-gui`)
 
 The desktop graphical interface provides a full-featured control panel for SerialBroker.
 
 ```
-broker-gui [--mock] [--fps 30..60]
+serialbroker-gui [--mock] [--fps 30..60]
 ```
 
 | Flag | Default | Description |
@@ -227,7 +227,7 @@ broker-gui [--mock] [--fps 30..60]
 
 #### Port Scanner
 
-- Discovers and lists all available serial ports on the host system (same platform-aware enumeration as `broker-cli list-ports`).
+- Discovers and lists all available serial ports on the host system (same platform-aware enumeration as `serialbroker list-ports`).
 - Displays stable IDs, port names, descriptions, and USB adapter hints.
 - Refresh button to re-scan.
 
@@ -256,7 +256,7 @@ broker-gui [--mock] [--fps 30..60]
 #### Export Diagnostics Button
 
 - One-click export of a diagnostic bundle (JSON) containing the current session state, statistics, and configuration.
-- Equivalent to `broker-cli doctor --export-bundle <PATH>`.
+- Equivalent to `serialbroker doctor --export-bundle <PATH>`.
 
 ---
 

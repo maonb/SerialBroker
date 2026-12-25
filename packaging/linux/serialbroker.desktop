@@ -8,6 +8,6 @@ Exec=serialbroker-gui
 TryExec=serialbroker-gui
 Icon=serialbroker
 Terminal=false
-Categories=Development;Utility;
+Categories=Development;Electronics;
 Keywords=serial;uart;tty;usb;com;embedded;multiplexer;
 StartupWMClass=serialbroker

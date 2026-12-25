@@ -53,7 +53,7 @@ The result is true human–AI pair development for embedded products: the AI can
 | Slow-reader isolation (fast readers) | No degradation | **389.64 Mbps**, 82 µs p99 | ✅ |
 | `serialbroker` CLI release binary size | < 5 MB | **~1.98 MiB** (2 073 336 bytes) | ✅ |
 | `SIGKILL` chaos recovery (0 orphans) | 100 % clean teardown | **4/4 passed**, 0 orphan resources | ✅ |
-| Workspace test suite | All pass | **147 passed**, 0 failed | ✅ |
+| Workspace test suite | All pass | **178 passed**, 0 failed | ✅ |
 | Real hardware HIL probe (CH340 `1a86:7523`) | Open / close / teardown | **1 passed** | ✅ |
 
 > Benchmarks measured locally via `gate2_performance.rs` and `gate2_chaos.rs` with `MockSerialDriver`; HIL probe on WCH CH340 at `/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0`.

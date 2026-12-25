@@ -4,6 +4,24 @@ All notable changes to SerialBroker are documented in this file following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-25
+
+### Added
+- **RFC 2217 virtual port transport** (`broker-core::transport::rfc2217`) supporting remote baud rate, DTR/RTS control lines, and RX/TX buffer purge negotiation, integrated into the `broker-gui` virtual port editor.
+- **Session Editor & Terminal UI enhancements** in `broker-gui`:
+  - Custom baud rate drag-value input alongside preset baud rate dropdown.
+  - Bottom Send bar mode selector (`Text`, `Escaped`, `Hex`) with line ending options.
+  - Status bar DTR/RTS control line toggles and RX/TX buffer purge actions.
+  - Configurable terminal line wrapping with line-count and overflow visual feedback.
+- **TUI event logging** in `broker-tui` for TX data and control acknowledgments.
+- **Debian/Ubuntu & APT packaging**:
+  - Policy-compliant `debian/` packaging (split `serialbroker` + `serialbroker-gui` packages), `packaging/linux/build-source-deb.sh` for Launchpad PPA, and roff manpages (`serialbroker(1)`, `serialbroker-tui(1)`, `serialbroker-gui(1)`).
+  - Automated `.github/workflows/ci.yml` (cross-OS test + `lintian` + `.deb` install/purge smoke test) and `.github/workflows/release-apt.yml` (GitHub Release + GPG-signed GitHub Pages APT repository for `amd64`/`arm64`).
+
+### Changed
+- Standardized installed binary names to `serialbroker`, `serialbroker-tui`, and `serialbroker-gui` across Linux, macOS, and Windows packaging to prevent `/usr/bin` namespace collisions.
+- Renamed udev rules to `70-serialbroker.rules` (installed to `/usr/lib/udev/rules.d/`) so `TAG+="uaccess"` executes before `73-seat-late.rules`.
+
 ## [0.1.6] - 2026-12-23
 
 ### Added
