@@ -6,6 +6,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
+# Remove Ubuntu container dpkg excludes so .deb QA tests extract /usr/share/man and /usr/share/doc
+RUN rm -f /etc/dpkg/dpkg.cfg.d/excludes
+
 # Install base tools, GitHub CLI, and all SerialBroker CI/packaging dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \

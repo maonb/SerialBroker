@@ -4,6 +4,7 @@
 *.log
 *.swp
 .env
+*.asc
 /dist
 
 # Agent workflow & planning files (kept local, not for the public repo)

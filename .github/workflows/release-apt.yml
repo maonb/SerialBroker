@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      apt_only:
+        description: "Republish APT repository from latest GitHub Release .deb assets (skip rebuilding)"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -21,6 +27,7 @@ env:
 jobs:
   build-deb:
     name: Build .deb (${{ matrix.arch }})
+    if: github.event_name != 'workflow_dispatch' || !inputs.apt_only
     runs-on: ${{ fromJSON(matrix.runner) }}
     strategy:
       fail-fast: false
@@ -65,6 +72,7 @@ jobs:
 
   build-static-musl:
     name: Build static musl CLI (x86_64)
+    if: github.event_name != 'workflow_dispatch' || !inputs.apt_only
     runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
@@ -128,6 +136,7 @@ jobs:
 
   publish-apt-repo:
     name: Build & Deploy APT Repository (GitHub Pages)
+    if: always() && (needs.build-deb.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.apt_only))
     needs: [build-deb]
     runs-on: [self-hosted, linux, x64]
     environment:
@@ -136,10 +145,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - name: Download built .deb artifacts
+        if: needs.build-deb.result == 'success'
+        uses: actions/download-artifact@v4
         with:
           path: incoming-debs
           merge-multiple: true
+
+      - name: Download .deb assets from latest GitHub Release
+        if: github.event_name == 'workflow_dispatch' && inputs.apt_only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf incoming-debs
+          mkdir -p incoming-debs
+          gh release download --pattern '*.deb' --dir incoming-debs
+          ls -lh incoming-debs/*.deb
 
       - name: Install APT repo tools
         run: |
@@ -166,6 +187,7 @@ jobs:
             dpkg-scanpackages --arch arm64 pool/main > dists/stable/main/binary-arm64/Packages
             gzip -9nc dists/stable/main/binary-arm64/Packages > dists/stable/main/binary-arm64/Packages.gz
 
+            TMP_REL="$(mktemp)"
             apt-ftparchive \
               -o APT::FTPArchive::Release::Origin="SerialBroker" \
               -o APT::FTPArchive::Release::Label="SerialBroker APT Repository" \
@@ -174,30 +196,36 @@ jobs:
               -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
               -o APT::FTPArchive::Release::Components="main" \
               -o APT::FTPArchive::Release::Description="Official APT repository for SerialBroker" \
-              release dists/stable > dists/stable/Release
+              release dists/stable > "$TMP_REL"
+            mv "$TMP_REL" dists/stable/Release
+            chmod 0644 dists/stable/Release
           )
 
-          if [[ -n "${APT_GPG_PRIVATE_KEY:-}" ]]; then
-            echo "Signing APT Release metadata with GPG..."
-            GNUPGHOME="$(mktemp -d)"
-            chmod 700 "$GNUPGHOME"
-            export GNUPGHOME
-            trap 'rm -rf "$GNUPGHOME"' EXIT
-            printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
-            KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/ {print $5; exit}')"
-            gpg --armor --export "$KEY_ID" > "$REPO_DIR/serialbroker.asc"
-            gpg --dearmor -o "$REPO_DIR/serialbroker.gpg" "$REPO_DIR/serialbroker.asc"
-
-            GPG_OPTS=(--batch --yes --digest-algo SHA256 -u "$KEY_ID")
-            if [[ -n "${APT_GPG_PASSPHRASE:-}" ]]; then
-              GPG_OPTS+=(--pinentry-mode loopback --passphrase "$APT_GPG_PASSPHRASE")
-            fi
-
-            gpg "${GPG_OPTS[@]}" -abs -o "$REPO_DIR/dists/stable/Release.gpg" "$REPO_DIR/dists/stable/Release"
-            gpg "${GPG_OPTS[@]}" --clearsign -o "$REPO_DIR/dists/stable/InRelease" "$REPO_DIR/dists/stable/Release"
-          else
-            echo "::warning::APT_GPG_PRIVATE_KEY secret is not configured. Published APT repo is unsigned."
+          if [[ -z "${APT_GPG_PRIVATE_KEY:-}" ]]; then
+            echo "::error::APT_GPG_PRIVATE_KEY secret is not configured in GitHub Repository Secrets. Refusing to publish an unsigned APT repository."
+            exit 1
           fi
+
+          echo "Signing APT Release metadata with GPG..."
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          export GNUPGHOME
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/ {print $5; exit}')"
+          gpg --armor --export "$KEY_ID" > "$REPO_DIR/serialbroker.asc"
+          gpg --dearmor -o "$REPO_DIR/serialbroker.gpg" "$REPO_DIR/serialbroker.asc"
+
+          GPG_OPTS=(--batch --yes --digest-algo SHA256 -u "$KEY_ID")
+          if [[ -n "${APT_GPG_PASSPHRASE:-}" ]]; then
+            GPG_OPTS+=(--pinentry-mode loopback --passphrase "$APT_GPG_PASSPHRASE")
+          fi
+
+          gpg "${GPG_OPTS[@]}" -abs -o "$REPO_DIR/dists/stable/Release.gpg" "$REPO_DIR/dists/stable/Release"
+          gpg "${GPG_OPTS[@]}" --clearsign -o "$REPO_DIR/dists/stable/InRelease" "$REPO_DIR/dists/stable/Release"
+          test -s "$REPO_DIR/serialbroker.gpg"
+          test -s "$REPO_DIR/dists/stable/Release.gpg"
+          test -s "$REPO_DIR/dists/stable/InRelease"
 
           cat > "$REPO_DIR/index.html" <<'HTML'
           <!doctype html>
