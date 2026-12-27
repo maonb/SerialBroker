@@ -204,4 +204,60 @@ mod tests {
             app.render_ui(ctx);
         });
     }
+
+    #[test]
+    fn test_terminal_search_ctrl_f_and_navigation() {
+        let mut app = SerialBrokerApp::new_headless(60);
+        app.session
+            .terminal
+            .push_bytes(b"line1 foo\r\nline2 bar\r\nline3 FOO\r\n");
+
+        // Pre-fill from single-line terminal selection
+        app.session
+            .terminal
+            .select_word_at(crate::terminal::TermPos { row: 0, col: 6 });
+        assert_eq!(app.session.terminal.selected_text().as_deref(), Some("foo"));
+
+        // Press Ctrl+F via headless egui RawInput
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            modifiers: egui::Modifiers::CTRL,
+            events: vec![egui::Event::Key {
+                key: egui::Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.render_ui(ctx);
+        });
+
+        assert!(app.terminal_search.open);
+        assert_eq!(app.terminal_search.query, "foo");
+        assert_eq!(app.terminal_search.matches.len(), 2);
+        assert_eq!(app.terminal_search.current_match, Some(0));
+        assert!(!app.auto_scroll);
+
+        // Next and Prev wrap around cleanly
+        app.terminal_search_next();
+        assert_eq!(app.terminal_search.current_match, Some(1));
+        app.terminal_search_next();
+        assert_eq!(app.terminal_search.current_match, Some(0));
+        app.terminal_search_prev();
+        assert_eq!(app.terminal_search.current_match, Some(1));
+
+        // Case-sensitive toggle narrows matches
+        app.terminal_search.case_sensitive = true;
+        app.sync_terminal_search(true);
+        assert_eq!(app.terminal_search.matches.len(), 1);
+        assert_eq!(app.terminal_search.current_match, Some(0));
+
+        // Close restores focus request to terminal
+        app.close_terminal_search();
+        assert!(!app.terminal_search.open);
+        assert!(app.focus_terminal_next_frame);
+    }
 }

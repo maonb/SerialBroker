@@ -13,6 +13,7 @@ pub enum GuiCommand {
     OpenVirtualPorts,
     ActivateAllVports,
     DeactivateAllVports,
+    FindInTerminal,
     ClearTerminal,
     ToggleLineWrap,
     ZoomIn,
@@ -94,6 +95,12 @@ pub const ALL_COMMANDS: &[CommandInfo] = &[
         label: "Deactivate All Virtual Ports",
         shortcut: "",
         category: "Virtual Ports",
+    },
+    CommandInfo {
+        cmd: GuiCommand::FindInTerminal,
+        label: "Find in Terminal",
+        shortcut: "Ctrl+F",
+        category: "Terminal",
     },
     CommandInfo {
         cmd: GuiCommand::ClearTerminal,

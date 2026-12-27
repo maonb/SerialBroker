@@ -38,6 +38,11 @@ pub fn render_menu_and_tab_bar(ctx: &egui::Context, app: &mut SerialBrokerApp) {
             });
 
             ui.menu_button("Edit", |ui| {
+                if ui.button("Find in Terminal  (Ctrl+F)").clicked() {
+                    app.pending_command = Some(GuiCommand::FindInTerminal);
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("Clear Terminal  (Ctrl+Shift+K)").clicked() {
                     app.pending_command = Some(GuiCommand::ClearTerminal);
                     ui.close_menu();

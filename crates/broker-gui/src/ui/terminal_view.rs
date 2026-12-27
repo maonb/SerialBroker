@@ -4,8 +4,8 @@ use crate::app::{ActiveDialog, SerialBrokerApp};
 use crate::commands::GuiCommand;
 use crate::config::clamp_terminal_font_size;
 use crate::terminal::{
-    encode_terminal_event_with_mode, LineEnding, TermPos, TerminalBuffer, TerminalInputAction,
-    MAX_TERM_COLS, MAX_TERM_ROWS, MIN_TERM_COLS, MIN_TERM_ROWS, TERMINAL_BG,
+    encode_terminal_event_with_mode, LineEnding, SearchHighlight, TermPos, TerminalBuffer,
+    TerminalInputAction, MAX_TERM_COLS, MAX_TERM_ROWS, MIN_TERM_COLS, MIN_TERM_ROWS, TERMINAL_BG,
 };
 use broker_core::platform::active_lock_holder_pid;
 use eframe::egui;
@@ -40,9 +40,7 @@ pub fn render_central_workspace(ctx: &egui::Context, app: &mut SerialBrokerApp) 
             ui.add_space(4.0);
         }
 
-        let show_welcome = !app.session.is_connected()
-            && app.session.terminal.line_count() <= 1
-            && app.session.terminal.plain_text().trim().is_empty();
+        let show_welcome = !app.is_terminal_visible();
 
         if show_welcome {
             render_welcome_view(ui, app);
@@ -191,15 +189,22 @@ fn render_welcome_view(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
 
 fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
     let terminal_id = ui.make_persistent_id("serial_terminal_pane");
-    let should_auto_focus = app.focus_terminal_next_frame
-        || (app.session.is_connected()
-            && app.dialog.is_none()
-            && ctx.memory(|m| m.focused().is_none() && !m.any_popup_open()));
+    let search_input_id = ui.make_persistent_id("terminal_search_input");
+    let search_claiming_focus = app.terminal_search.open && app.terminal_search.focus_input;
+    if search_claiming_focus {
+        ctx.memory_mut(|m| m.request_focus(search_input_id));
+    }
+    let should_auto_focus = !search_claiming_focus
+        && (app.focus_terminal_next_frame
+            || (app.session.is_connected()
+                && app.dialog.is_none()
+                && !app.terminal_search.open
+                && ctx.memory(|m| m.focused().is_none() && !m.any_popup_open())));
     if should_auto_focus {
         app.focus_terminal_next_frame = false;
         ctx.memory_mut(|m| m.request_focus(terminal_id));
     }
-    let is_focused = ctx.memory(|m| m.has_focus(terminal_id));
+    let is_focused = !search_claiming_focus && ctx.memory(|m| m.has_focus(terminal_id));
     app.terminal_focused = is_focused;
 
     let profile = app.current_profile().clone();
@@ -263,6 +268,13 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
             if ui.small_button("Clear").clicked() {
                 app.session.terminal.clear();
             }
+            if ui
+                .small_button("Find")
+                .on_hover_text("Find in Terminal (Ctrl+F)")
+                .clicked()
+            {
+                app.open_terminal_search();
+            }
             if ui.small_button("Paste").clicked() {
                 request_terminal_paste(app, ctx, terminal_id, line_ending);
             }
@@ -309,12 +321,25 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         });
     });
 
+    if app.terminal_search.open {
+        render_terminal_search_bar(ctx, ui, app, search_input_id, terminal_id);
+        app.sync_terminal_search(true);
+    }
+
     let visual_rows = app
         .session
         .terminal
         .build_visual_rows(view_cols, effective_wrap, is_focused);
     let total_visual_rows = visual_rows.len().max(1);
     let has_horizontal_overflow = !effective_wrap && max_line_cols > view_cols;
+    let search_highlight = if app.terminal_search.open && !app.terminal_search.matches.is_empty() {
+        Some(SearchHighlight {
+            matches: &app.terminal_search.matches,
+            active_match: app.terminal_search.current_match,
+        })
+    } else {
+        None
+    };
 
     let mut first_row_top = ui.cursor().top();
     let mut content_left = ui.cursor().left();
@@ -356,7 +381,12 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
                         let job = app
                             .session
                             .terminal
-                            .build_visual_row_layout_job(slice, &font_id, is_focused);
+                            .build_visual_row_layout_job_with_search(
+                                slice,
+                                &font_id,
+                                is_focused,
+                                search_highlight,
+                            );
                         ui.add(
                             egui::Label::new(job)
                                 .selectable(false)
@@ -366,6 +396,38 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
                 })
         })
         .inner;
+
+    if app.terminal_search.scroll_to_active {
+        app.terminal_search.scroll_to_active = false;
+        if let Some(active) = app.terminal_search.active_match() {
+            let target_vis_idx = visual_rows
+                .iter()
+                .position(|s| {
+                    s.logical_row == active.row
+                        && active.col_start >= s.col_start
+                        && active.col_start < s.col_end
+                })
+                .or_else(|| visual_rows.iter().position(|s| s.logical_row == active.row));
+            if let Some(vis_idx) = target_vis_idx {
+                let viewport_h = scroll_out.inner_rect.height();
+                let max_offset_y = (scroll_out.content_size.y - viewport_h).max(0.0);
+                let match_y = vis_idx as f32 * row_height;
+                let mut state = scroll_out.state;
+                state.offset.y = (match_y - viewport_h * 0.4).clamp(0.0, max_offset_y);
+                if !effective_wrap {
+                    let viewport_w = scroll_out.inner_rect.width();
+                    let max_offset_x = (scroll_out.content_size.x - viewport_w).max(0.0);
+                    let match_x = active.col_start as f32 * char_width;
+                    let match_end_x = active.col_end as f32 * char_width;
+                    if match_x < state.offset.x || match_end_x > state.offset.x + viewport_w {
+                        state.offset.x = (match_x - viewport_w * 0.25).clamp(0.0, max_offset_x);
+                    }
+                }
+                state.store(ctx, scroll_out.id);
+                ctx.request_repaint();
+            }
+        }
+    }
 
     // Exclude the scrollbar gutters so clicks/drags on scrollbars are not swallowed.
     let mut term_rect = scroll_out.inner_rect;
@@ -579,6 +641,11 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
             ui.close_menu();
         }
         ui.separator();
+        if ui.button("Find... (Ctrl+F)").clicked() {
+            app.pending_command = Some(GuiCommand::FindInTerminal);
+            ui.close_menu();
+        }
+        ui.separator();
         if ui
             .button(if app.config.ui.terminal_wrap {
                 "Disable Line Wrap (Horizontal Scroll)  (Alt+Z)"
@@ -712,5 +779,138 @@ fn paste_middle_click(
         app.enqueue_paste(&text, line_ending);
     } else {
         request_terminal_paste(app, ctx, terminal_id, line_ending);
+    }
+}
+
+fn render_terminal_search_bar(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    app: &mut SerialBrokerApp,
+    search_input_id: egui::Id,
+    terminal_id: egui::Id,
+) {
+    let mut nav_delta: i8 = 0;
+    let mut close_search = false;
+    let mut keep_search_focus = false;
+
+    egui::Frame::NONE
+        .fill(egui::Color32::from_rgb(22, 27, 34))
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgb(48, 54, 61),
+        ))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Find:");
+
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.terminal_search.query)
+                        .id(search_input_id)
+                        .hint_text("Search terminal...")
+                        .desired_width(240.0),
+                );
+
+                if app.terminal_search.focus_input {
+                    app.terminal_search.focus_input = false;
+                    resp.request_focus();
+                }
+                if app.terminal_search.select_all_input {
+                    app.terminal_search.select_all_input = false;
+                    if !app.terminal_search.query.is_empty() {
+                        if let Some(mut state) = egui::TextEdit::load_state(ctx, search_input_id) {
+                            let char_len = app.terminal_search.query.chars().count();
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(0),
+                                    egui::text::CCursor::new(char_len),
+                                )));
+                            state.store(ctx, search_input_id);
+                        }
+                    }
+                }
+
+                // Sync right after edit so match counter reflects latest query on this frame.
+                app.sync_terminal_search(true);
+
+                if resp.has_focus() || resp.lost_focus() {
+                    let (enter, shift, esc) = ctx.input(|i| {
+                        (
+                            i.key_pressed(egui::Key::Enter),
+                            i.modifiers.shift,
+                            i.key_pressed(egui::Key::Escape),
+                        )
+                    });
+                    if esc {
+                        close_search = true;
+                    } else if enter {
+                        nav_delta = if shift { -1 } else { 1 };
+                        keep_search_focus = true;
+                    }
+                }
+
+                if ui
+                    .selectable_label(app.terminal_search.case_sensitive, "Aa")
+                    .on_hover_text("Match Case")
+                    .clicked()
+                {
+                    app.terminal_search.case_sensitive = !app.terminal_search.case_sensitive;
+                    app.sync_terminal_search(true);
+                    keep_search_focus = true;
+                }
+
+                let total = app.terminal_search.matches.len();
+                let has_matches = total > 0;
+                if app.terminal_search.query.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(139, 148, 158), "Type to search");
+                } else if has_matches {
+                    let cur = app.terminal_search.current_match.map_or(0, |i| i + 1);
+                    ui.label(format!("{cur} / {total}"));
+                } else {
+                    ui.colored_label(egui::Color32::from_rgb(248, 81, 73), "No matches");
+                }
+
+                if ui
+                    .add_enabled(has_matches, egui::Button::new("▲").small())
+                    .on_hover_text("Previous match (Shift+Enter / Shift+F3)")
+                    .clicked()
+                {
+                    nav_delta = -1;
+                }
+                if ui
+                    .add_enabled(has_matches, egui::Button::new("▼").small())
+                    .on_hover_text("Next match (Enter / F3)")
+                    .clicked()
+                {
+                    nav_delta = 1;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Close search (Esc)")
+                        .clicked()
+                    {
+                        close_search = true;
+                    }
+                });
+            });
+        });
+    ui.add_space(4.0);
+
+    if close_search {
+        app.close_terminal_search();
+        ctx.memory_mut(|m| m.request_focus(terminal_id));
+    } else {
+        if nav_delta > 0 {
+            app.terminal_search_next();
+        } else if nav_delta < 0 {
+            app.terminal_search_prev();
+        }
+        if keep_search_focus {
+            ctx.memory_mut(|m| m.request_focus(search_input_id));
+        }
     }
 }

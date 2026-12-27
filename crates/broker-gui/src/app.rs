@@ -10,7 +10,7 @@ use crate::session::{
     ConnectionSession, DisplayFormat, GuiLogEntry, VirtualPortRuntime, CLIENT_ID_GUI_SEND_BAR,
     CLIENT_ID_GUI_TERMINAL,
 };
-use crate::terminal::{split_paste_chunks, LineEnding, TermPos};
+use crate::terminal::{split_paste_chunks, LineEnding, SearchMatch, TermPos};
 use crate::toast::ToastManager;
 use crate::ui;
 use broker_core::diagnostics::export_diagnostic_bundle;
@@ -260,6 +260,48 @@ pub enum ActiveDialog {
     },
 }
 
+/// In-terminal search bar state (`Ctrl+F`).
+#[derive(Debug, Clone)]
+pub struct TerminalSearchState {
+    pub open: bool,
+    pub query: String,
+    pub case_sensitive: bool,
+    pub matches: Vec<SearchMatch>,
+    pub current_match: Option<usize>,
+    pub focus_input: bool,
+    pub select_all_input: bool,
+    pub scroll_to_active: bool,
+    pub last_revision: u64,
+    pub last_query: String,
+    pub last_case_sensitive: bool,
+}
+
+impl Default for TerminalSearchState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            case_sensitive: false,
+            matches: Vec::new(),
+            current_match: None,
+            focus_input: false,
+            select_all_input: false,
+            scroll_to_active: false,
+            last_revision: u64::MAX,
+            last_query: String::new(),
+            last_case_sensitive: false,
+        }
+    }
+}
+
+impl TerminalSearchState {
+    /// Return the currently focused `SearchMatch`, if any.
+    pub fn active_match(&self) -> Option<SearchMatch> {
+        let idx = self.current_match?;
+        self.matches.get(idx).copied()
+    }
+}
+
 /// Main application state for SerialBroker GUI.
 pub struct SerialBrokerApp {
     pub runtime: Option<tokio::runtime::Runtime>,
@@ -290,6 +332,8 @@ pub struct SerialBrokerApp {
     pub selection_anchor: Option<TermPos>,
     pub pending_paste: bool,
     pub focus_mode: bool,
+    /// In-terminal search bar state (`Ctrl+F`).
+    pub terminal_search: TerminalSearchState,
     /// Persistent OS clipboard handle (required on X11 to keep PRIMARY selection alive).
     pub clipboard: Option<arboard::Clipboard>,
     /// Queued line/chunk payloads for paced multi-line UART paste.
@@ -349,6 +393,7 @@ impl SerialBrokerApp {
             selection_anchor: None,
             pending_paste: false,
             focus_mode: false,
+            terminal_search: TerminalSearchState::default(),
             clipboard: None,
             paste_queue: VecDeque::new(),
             next_paste_at: Instant::now(),
@@ -1030,6 +1075,7 @@ impl SerialBrokerApp {
             }
             GuiCommand::ActivateAllVports => self.activate_all_vports(),
             GuiCommand::DeactivateAllVports => self.deactivate_all_vports(),
+            GuiCommand::FindInTerminal => self.open_terminal_search(),
             GuiCommand::ClearTerminal => {
                 self.session.terminal.clear();
             }
@@ -1192,9 +1238,114 @@ impl SerialBrokerApp {
         }
     }
 
-    /// Handle global keyboard shortcuts (`Ctrl+Shift+*`, `Ctrl+B`, `Ctrl+J`, `F11`).
+    /// Returns true when the terminal pane (rather than the Welcome view) is visible.
+    pub fn is_terminal_visible(&self) -> bool {
+        self.session.is_connected()
+            || self.session.terminal.line_count() > 1
+            || !self.session.terminal.plain_text().trim().is_empty()
+    }
+
+    /// Open (or re-focus) the in-terminal search bar (`Ctrl+F`).
+    pub fn open_terminal_search(&mut self) {
+        if !self.is_terminal_visible() {
+            self.toasts.info("No terminal output to search");
+            return;
+        }
+        if let Some(selected) = self
+            .session
+            .terminal
+            .selected_text()
+            .filter(|s| !s.is_empty() && !s.contains('\n'))
+        {
+            self.terminal_search.query = selected;
+        }
+        self.terminal_search.open = true;
+        self.terminal_search.focus_input = true;
+        self.terminal_search.select_all_input = true;
+        self.focus_terminal_next_frame = false;
+        self.terminal_focused = false;
+        self.sync_terminal_search(true);
+    }
+
+    /// Close the in-terminal search bar and restore focus to the terminal pane.
+    pub fn close_terminal_search(&mut self) {
+        self.terminal_search.open = false;
+        self.terminal_search.focus_input = false;
+        self.terminal_search.select_all_input = false;
+        self.terminal_search.scroll_to_active = false;
+        self.focus_terminal_next_frame = true;
+    }
+
+    /// Recompute terminal search matches when the query, case sensitivity, or terminal buffer changed.
+    pub fn sync_terminal_search(&mut self, scroll_if_changed: bool) {
+        if !self.terminal_search.open {
+            return;
+        }
+        let rev = self.session.terminal.revision();
+        let query_changed = self.terminal_search.query != self.terminal_search.last_query
+            || self.terminal_search.case_sensitive != self.terminal_search.last_case_sensitive;
+        if !query_changed && rev == self.terminal_search.last_revision {
+            return;
+        }
+
+        self.terminal_search.matches = self.session.terminal.find_matches(
+            &self.terminal_search.query,
+            self.terminal_search.case_sensitive,
+        );
+        self.terminal_search.last_revision = rev;
+        self.terminal_search.last_query = self.terminal_search.query.clone();
+        self.terminal_search.last_case_sensitive = self.terminal_search.case_sensitive;
+
+        if self.terminal_search.matches.is_empty() {
+            self.terminal_search.current_match = None;
+        } else if query_changed || self.terminal_search.current_match.is_none() {
+            self.terminal_search.current_match = Some(0);
+            if scroll_if_changed {
+                self.terminal_search.scroll_to_active = true;
+                self.auto_scroll = false;
+            }
+        } else if let Some(idx) = self.terminal_search.current_match {
+            self.terminal_search.current_match =
+                Some(idx.min(self.terminal_search.matches.len() - 1));
+        }
+    }
+
+    /// Advance to the next terminal search match (wrapping around).
+    pub fn terminal_search_next(&mut self) {
+        self.sync_terminal_search(false);
+        let len = self.terminal_search.matches.len();
+        if len == 0 {
+            return;
+        }
+        let next = match self.terminal_search.current_match {
+            Some(idx) => (idx + 1) % len,
+            None => 0,
+        };
+        self.terminal_search.current_match = Some(next);
+        self.terminal_search.scroll_to_active = true;
+        self.auto_scroll = false;
+    }
+
+    /// Move to the previous terminal search match (wrapping around).
+    pub fn terminal_search_prev(&mut self) {
+        self.sync_terminal_search(false);
+        let len = self.terminal_search.matches.len();
+        if len == 0 {
+            return;
+        }
+        let prev = match self.terminal_search.current_match {
+            Some(0) | None => len - 1,
+            Some(idx) => idx - 1,
+        };
+        self.terminal_search.current_match = Some(prev);
+        self.terminal_search.scroll_to_active = true;
+        self.auto_scroll = false;
+    }
+
+    /// Handle global keyboard shortcuts (`Ctrl+Shift+*`, `Ctrl+F`, `Ctrl+B`, `Ctrl+J`, `F11`).
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let mut triggered = None;
+        let mut search_nav: i8 = 0;
         ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
             let shift = i.modifiers.shift;
@@ -1208,6 +1359,20 @@ impl SerialBrokerApp {
                 triggered = Some(GuiCommand::EditCurrentSession);
             } else if ctrl && shift && i.key_pressed(egui::Key::K) {
                 triggered = Some(GuiCommand::ClearTerminal);
+            } else if ctrl
+                && !i.modifiers.alt
+                && i.key_pressed(egui::Key::F)
+                && self.dialog.is_none()
+            {
+                triggered = Some(GuiCommand::FindInTerminal);
+            } else if self.terminal_search.open
+                && self.dialog.is_none()
+                && !self.terminal_focused
+                && !ctrl
+                && !i.modifiers.alt
+                && i.key_pressed(egui::Key::F3)
+            {
+                search_nav = if shift { -1 } else { 1 };
             } else if ctrl && !shift && i.key_pressed(egui::Key::B) && !self.terminal_focused {
                 triggered = Some(GuiCommand::ToggleSidebar);
             } else if ctrl && !shift && i.key_pressed(egui::Key::J) && !self.terminal_focused {
@@ -1228,6 +1393,10 @@ impl SerialBrokerApp {
         });
         if let Some(cmd) = triggered {
             self.execute_command(cmd);
+        } else if search_nav > 0 {
+            self.terminal_search_next();
+        } else if search_nav < 0 {
+            self.terminal_search_prev();
         }
     }
 

@@ -42,6 +42,29 @@ const CURSOR_FG: egui::Color32 = egui::Color32::from_rgb(13, 17, 23);
 /// Mouse text selection highlight background color.
 const SELECTION_BG: egui::Color32 = egui::Color32::from_rgb(38, 79, 120);
 
+/// Search match highlight colors (non-active matches).
+const SEARCH_MATCH_BG: egui::Color32 = egui::Color32::from_rgb(97, 74, 24);
+const SEARCH_MATCH_FG: egui::Color32 = egui::Color32::from_rgb(255, 244, 214);
+
+/// Active (currently focused) search match highlight colors.
+const SEARCH_ACTIVE_BG: egui::Color32 = egui::Color32::from_rgb(235, 168, 36);
+const SEARCH_ACTIVE_FG: egui::Color32 = egui::Color32::from_rgb(13, 17, 23);
+
+/// A single search match inside `TerminalBuffer` (`[col_start..col_end)` in char columns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub row: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+}
+
+/// Active search highlight context passed when rendering a terminal row.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SearchHighlight<'a> {
+    pub matches: &'a [SearchMatch],
+    pub active_match: Option<usize>,
+}
+
 /// Position inside the terminal buffer (`row` 0-indexed from top of scrollback, `col` in characters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TermPos {
@@ -416,6 +439,8 @@ pub struct TerminalBuffer {
     utf8_pending: Vec<u8>,
     /// Outbound terminal responses (e.g., DSR `\x1b[row;colR`, DA `\x1b[?1;2c`).
     pending_responses: Vec<Vec<u8>>,
+    /// Monotonic revision bumped whenever terminal text content changes.
+    revision: u64,
 }
 
 impl Default for TerminalBuffer {
@@ -447,7 +472,13 @@ impl TerminalBuffer {
             selection: None,
             utf8_pending: Vec::with_capacity(4),
             pending_responses: Vec::new(),
+            revision: 0,
         }
+    }
+
+    /// Monotonic revision number incremented on every content change.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Current viewport dimensions `(rows, cols)`.
@@ -480,6 +511,7 @@ impl TerminalBuffer {
         self.primary
             .resize(new_rows, new_cols, Some(&mut self.lines));
         self.alternate.resize(new_rows, new_cols, None);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Clear all scrollback lines, screen grids, selection, and ANSI parser state.
@@ -503,6 +535,7 @@ impl TerminalBuffer {
         self.selection = None;
         self.utf8_pending.clear();
         self.pending_responses.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Feed incoming serial bytes into the terminal stream emulator,
@@ -511,6 +544,7 @@ impl TerminalBuffer {
         if bytes.is_empty() {
             return;
         }
+        self.revision = self.revision.wrapping_add(1);
         let mut combined;
         let mut slice = if self.utf8_pending.is_empty() {
             bytes
@@ -835,6 +869,36 @@ impl TerminalBuffer {
         out
     }
 
+    /// Find all non-overlapping occurrences of `query` across scrollback and the active screen.
+    pub fn find_matches(&self, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let query_chars: Vec<char> = query.chars().collect();
+        let query_is_ascii = query.is_ascii();
+        let query_lower_chars: Vec<char> = if !case_sensitive && !query_is_ascii {
+            query.to_lowercase().chars().collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut matches = Vec::new();
+        let total = self.line_count();
+        for row in 0..total {
+            let chars = self.row_chars(row);
+            find_matches_in_row(
+                row,
+                &chars,
+                &query_chars,
+                case_sensitive,
+                query_is_ascii,
+                &query_lower_chars,
+                &mut matches,
+            );
+        }
+        matches
+    }
+
     /// Build a monospace `LayoutJob` for an entire logical row `row`, applying selection highlight and active cursor.
     #[allow(dead_code)]
     pub fn build_row_layout_job(
@@ -854,11 +918,24 @@ impl TerminalBuffer {
 
     /// Build a monospace `LayoutJob` for a visual row slice (`col_start..col_end` of `logical_row`),
     /// applying ANSI styling, selection highlight, and active cursor highlight.
+    #[allow(dead_code)]
     pub fn build_visual_row_layout_job(
         &self,
         slice: VisualRowSlice,
         font_id: &egui::FontId,
         show_cursor: bool,
+    ) -> egui::text::LayoutJob {
+        self.build_visual_row_layout_job_with_search(slice, font_id, show_cursor, None)
+    }
+
+    /// Build a monospace `LayoutJob` for a visual row slice (`col_start..col_end` of `logical_row`),
+    /// applying ANSI styling, optional search match highlighting, selection highlight, and active cursor.
+    pub fn build_visual_row_layout_job_with_search(
+        &self,
+        slice: VisualRowSlice,
+        font_id: &egui::FontId,
+        show_cursor: bool,
+        search: Option<SearchHighlight<'_>>,
     ) -> egui::text::LayoutJob {
         let mut job = egui::text::LayoutJob::default();
         let row = slice.logical_row;
@@ -936,12 +1013,44 @@ impl TerminalBuffer {
             return job;
         }
 
+        let active_match_idx = search.and_then(|s| s.active_match);
+        let (row_match_slice, row_match_base): (&[SearchMatch], usize) = match search {
+            Some(hl) if !hl.matches.is_empty() => {
+                let start = hl.matches.partition_point(|m| m.row < row);
+                let mut end = start;
+                while end < hl.matches.len() && hl.matches[end].row == row {
+                    end += 1;
+                }
+                (&hl.matches[start..end], start)
+            }
+            _ => (&[], 0),
+        };
+        let mut match_cursor = 0usize;
+        while match_cursor < row_match_slice.len()
+            && row_match_slice[match_cursor].col_end <= col_start
+        {
+            match_cursor += 1;
+        }
+
         let mut run_text = String::new();
         let mut run_fg = TERMINAL_FG;
         let mut run_bg = egui::Color32::TRANSPARENT;
         let mut run_underline = false;
 
         for col in col_start..col_end {
+            while match_cursor < row_match_slice.len()
+                && row_match_slice[match_cursor].col_end <= col
+            {
+                match_cursor += 1;
+            }
+            let search_state = row_match_slice.get(match_cursor).and_then(|m| {
+                if col >= m.col_start && col < m.col_end {
+                    Some(active_match_idx == Some(row_match_base + match_cursor))
+                } else {
+                    None
+                }
+            });
+
             let cell = row_cells.get(col).copied().unwrap_or_default();
             let (base_fg, base_bg) = cell.effective_colors();
             let is_cursor = cursor_col == Some(col);
@@ -951,6 +1060,10 @@ impl TerminalBuffer {
                 (CURSOR_FG, CURSOR_BG)
             } else if is_selected {
                 (base_fg, SELECTION_BG)
+            } else if search_state == Some(true) {
+                (SEARCH_ACTIVE_FG, SEARCH_ACTIVE_BG)
+            } else if search_state == Some(false) {
+                (SEARCH_MATCH_FG, SEARCH_MATCH_BG)
             } else {
                 (base_fg, base_bg)
             };
@@ -1798,6 +1911,82 @@ fn ansi_standard_color(idx: u16, bright: bool) -> egui::Color32 {
     }
 }
 
+fn find_matches_in_row(
+    row: usize,
+    chars: &[char],
+    query_chars: &[char],
+    case_sensitive: bool,
+    query_is_ascii: bool,
+    query_lower_chars: &[char],
+    out: &mut Vec<SearchMatch>,
+) {
+    if query_chars.is_empty() || chars.is_empty() {
+        return;
+    }
+    if case_sensitive || query_is_ascii {
+        let qlen = query_chars.len();
+        if chars.len() < qlen {
+            return;
+        }
+        let mut col = 0;
+        while col + qlen <= chars.len() {
+            let matched = if case_sensitive {
+                chars[col..col + qlen] == *query_chars
+            } else {
+                chars[col..col + qlen]
+                    .iter()
+                    .zip(query_chars.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            };
+            if matched {
+                out.push(SearchMatch {
+                    row,
+                    col_start: col,
+                    col_end: col + qlen,
+                });
+                col += qlen;
+            } else {
+                col += 1;
+            }
+        }
+        return;
+    }
+
+    // Unicode case-insensitive matching preserving original character column spans.
+    let qlen = query_lower_chars.len();
+    if qlen == 0 {
+        return;
+    }
+    let mut lowered: Vec<(char, usize)> = Vec::with_capacity(chars.len());
+    for (orig_col, &ch) in chars.iter().enumerate() {
+        for lc in ch.to_lowercase() {
+            lowered.push((lc, orig_col));
+        }
+    }
+    if lowered.len() < qlen {
+        return;
+    }
+    let mut i = 0;
+    while i + qlen <= lowered.len() {
+        let matched = lowered[i..i + qlen]
+            .iter()
+            .zip(query_lower_chars.iter())
+            .all(|((lc, _), qc)| lc == qc);
+        if matched {
+            let col_start = lowered[i].1;
+            let col_end = lowered[i + qlen - 1].1 + 1;
+            out.push(SearchMatch {
+                row,
+                col_start,
+                col_end,
+            });
+            i += qlen;
+        } else {
+            i += 1;
+        }
+    }
+}
+
 fn cells_to_spans(cells: &[TermCell]) -> Vec<TerminalSpan> {
     let mut spans: Vec<TerminalSpan> = Vec::new();
     for &cell in cells {
@@ -2518,5 +2707,109 @@ mod tests {
         assert_eq!(flood.line_count(), 2);
         assert_eq!(flood.row_len(0), MAX_LINE_COLS);
         assert_eq!(flood.row_len(1), 10);
+    }
+
+    #[test]
+    fn terminal_search_finds_matches_and_highlights_active_and_wrapped() {
+        let mut term = TerminalBuffer::new();
+        let rev0 = term.revision();
+        term.push_bytes(
+            "Boot ERROR: init\r\nerror again, Error!\r\naaaa\r\nTIẾNG VIỆT ok\r\n".as_bytes(),
+        );
+        assert!(term.revision() > rev0);
+
+        // Empty query yields no matches
+        assert!(term.find_matches("", false).is_empty());
+
+        // Case-insensitive ASCII matches across rows
+        let ci = term.find_matches("error", false);
+        assert_eq!(
+            ci,
+            vec![
+                SearchMatch {
+                    row: 0,
+                    col_start: 5,
+                    col_end: 10,
+                },
+                SearchMatch {
+                    row: 1,
+                    col_start: 0,
+                    col_end: 5,
+                },
+                SearchMatch {
+                    row: 1,
+                    col_start: 13,
+                    col_end: 18,
+                },
+            ]
+        );
+
+        // Case-sensitive matching
+        let cs = term.find_matches("ERROR", true);
+        assert_eq!(
+            cs,
+            vec![SearchMatch {
+                row: 0,
+                col_start: 5,
+                col_end: 10,
+            }]
+        );
+
+        // Non-overlapping repeated pattern
+        let non_overlap = term.find_matches("aa", false);
+        assert_eq!(
+            non_overlap,
+            vec![
+                SearchMatch {
+                    row: 2,
+                    col_start: 0,
+                    col_end: 2,
+                },
+                SearchMatch {
+                    row: 2,
+                    col_start: 2,
+                    col_end: 4,
+                },
+            ]
+        );
+
+        // Unicode case-insensitive match preserves character column offsets
+        let vn = term.find_matches("việt", false);
+        assert_eq!(
+            vn,
+            vec![SearchMatch {
+                row: 3,
+                col_start: 6,
+                col_end: 10,
+            }]
+        );
+
+        // Highlighting applies SEARCH_ACTIVE_BG to active match and SEARCH_MATCH_BG to others
+        let font_id = egui::FontId::monospace(13.5);
+        let hl = SearchHighlight {
+            matches: &ci,
+            active_match: Some(1),
+        };
+        let slice = VisualRowSlice {
+            logical_row: 1,
+            col_start: 0,
+            col_end: term.row_len(1),
+            is_continuation: false,
+        };
+        let job = term.build_visual_row_layout_job_with_search(slice, &font_id, false, Some(hl));
+        assert!(job
+            .sections
+            .iter()
+            .any(|s| s.format.background == SEARCH_ACTIVE_BG));
+        assert!(job
+            .sections
+            .iter()
+            .any(|s| s.format.background == SEARCH_MATCH_BG));
+
+        // Clear bumps revision and removes matches
+        let rev1 = term.revision();
+        term.clear();
+        assert!(term.revision() > rev1);
+        assert!(term.find_matches("error", false).is_empty());
     }
 }
