@@ -10,7 +10,7 @@ use crate::session::{
     ConnectionSession, DisplayFormat, GuiLogEntry, VirtualPortRuntime, CLIENT_ID_GUI_SEND_BAR,
     CLIENT_ID_GUI_TERMINAL,
 };
-use crate::terminal::{split_paste_chunks, LineEnding, SearchMatch, TermPos};
+use crate::terminal::{split_paste_chunks, LineEnding, SearchMatch, SelectionGranularity, TermPos};
 use crate::toast::ToastManager;
 use crate::ui;
 use broker_core::diagnostics::export_diagnostic_bundle;
@@ -302,6 +302,50 @@ impl TerminalSearchState {
     }
 }
 
+/// Mouse pointer & multi-click selection state for the terminal viewport.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TerminalPointerState {
+    /// True while the primary mouse button is held down from a press inside the terminal pane.
+    pub active_drag: bool,
+    /// Selection granularity for the current press/drag (`Char`, `Word`, or `Line`).
+    pub granularity: SelectionGranularity,
+    /// Selection anchor in logical terminal coordinates.
+    pub anchor: Option<TermPos>,
+    /// True when a double-click press landed on actual text (rather than blank margin).
+    pub word_anchor_in_text: bool,
+    /// Observed `TerminalBuffer::evicted_lines()` when `anchor` was recorded/synced.
+    pub anchor_evicted_base: u64,
+    /// `egui` timestamp (`InputState::time`, in seconds) of the previous primary press.
+    pub last_press_time: Option<f64>,
+    /// Screen position of the previous primary press.
+    pub last_press_pos: Option<egui::Pos2>,
+    /// Current multi-click streak (`1` = char, `2` = word/cluster, `3` = full line).
+    pub click_streak: u8,
+    /// Last measured outer `available_width` and resulting clickable `term_rect.width()`.
+    pub last_layout_widths: Option<(f32, f32)>,
+    /// Screen-space rectangle of the first rendered visual row (useful for layout diagnostics/tests).
+    pub last_first_row_rect: Option<egui::Rect>,
+}
+
+impl TerminalPointerState {
+    /// Keep `anchor` synchronized when the terminal scrollback ring buffer evicts oldest lines
+    /// or when `TerminalBuffer::clear()` resets the buffer.
+    pub fn sync_evictions(&mut self, current_evicted: u64) {
+        if current_evicted < self.anchor_evicted_base {
+            // Terminal buffer was cleared.
+            self.anchor = None;
+            self.active_drag = false;
+            self.anchor_evicted_base = current_evicted;
+        } else if current_evicted > self.anchor_evicted_base {
+            let delta = (current_evicted - self.anchor_evicted_base) as usize;
+            if let Some(ref mut anchor) = self.anchor {
+                anchor.row = anchor.row.saturating_sub(delta);
+            }
+            self.anchor_evicted_base = current_evicted;
+        }
+    }
+}
+
 /// Main application state for SerialBroker GUI.
 pub struct SerialBrokerApp {
     pub runtime: Option<tokio::runtime::Runtime>,
@@ -328,8 +372,7 @@ pub struct SerialBrokerApp {
     pub auto_scroll: bool,
     pub terminal_focused: bool,
     pub focus_terminal_next_frame: bool,
-    pub drag_anchor: Option<TermPos>,
-    pub selection_anchor: Option<TermPos>,
+    pub pointer_state: TerminalPointerState,
     pub pending_paste: bool,
     pub focus_mode: bool,
     /// In-terminal search bar state (`Ctrl+F`).
@@ -389,8 +432,7 @@ impl SerialBrokerApp {
             auto_scroll: true,
             terminal_focused: false,
             focus_terminal_next_frame: false,
-            drag_anchor: None,
-            selection_anchor: None,
+            pointer_state: TerminalPointerState::default(),
             pending_paste: false,
             focus_mode: false,
             terminal_search: TerminalSearchState::default(),

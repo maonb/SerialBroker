@@ -4,8 +4,9 @@ use crate::app::{ActiveDialog, SerialBrokerApp};
 use crate::commands::GuiCommand;
 use crate::config::clamp_terminal_font_size;
 use crate::terminal::{
-    encode_terminal_event_with_mode, LineEnding, SearchHighlight, TermPos, TerminalBuffer,
-    TerminalInputAction, MAX_TERM_COLS, MAX_TERM_ROWS, MIN_TERM_COLS, MIN_TERM_ROWS, TERMINAL_BG,
+    encode_terminal_event_with_mode, LineEnding, SearchHighlight, SelectionGranularity, TermPos,
+    TerminalBuffer, TerminalInputAction, TrailingSelectionFill, VisualRowSlice, MAX_TERM_COLS,
+    MAX_TERM_ROWS, MIN_TERM_COLS, MIN_TERM_ROWS, SELECTION_BG, TERMINAL_BG, TERMINAL_FG,
 };
 use broker_core::platform::active_lock_holder_pid;
 use eframe::egui;
@@ -219,16 +220,17 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         egui::Color32::from_rgb(48, 54, 61)
     };
 
+    let ppp = ctx.pixels_per_point().max(0.5);
     let font_size = clamp_terminal_font_size(app.config.ui.terminal_font_size);
     let font_id = egui::FontId::monospace(font_size);
-    let (char_width, row_height) = ui.fonts(|f| {
-        let sample = ['M', '0', 'a', '_'];
-        let avg_w: f32 = sample
-            .iter()
-            .map(|&c| f.glyph_width(&font_id, c))
-            .sum::<f32>()
-            / sample.len() as f32;
-        (avg_w.max(1.0), f.row_height(&font_id).max(font_size))
+    let (cell_width, row_height) = ui.fonts(|f| {
+        // Match `epaint::text_layout::layout_section`, which rounds `cursor_x` to the pixel grid
+        // after every glyph. Using the pixel-rounded advance eliminates cumulative horizontal drift.
+        let raw_w = f.glyph_width(&font_id, '0').max(1.0);
+        let rounded_w = ((raw_w * ppp).round() / ppp).max(1.0);
+        let raw_h = f.row_height(&font_id).max(font_size);
+        let rounded_h = ((raw_h * ppp).round() / ppp).max(1.0);
+        (rounded_w, rounded_h)
     });
     let total_logical_rows = app.session.terminal.line_count().max(1);
     let max_line_cols = app.session.terminal.max_row_len();
@@ -236,14 +238,20 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
     let effective_wrap = app.config.ui.terminal_wrap && !in_alt_screen;
     let line_ending: LineEnding = app.current_profile().line_ending.into();
 
-    // Estimate visible viewport columns ahead of layout so visual soft-wrap fits cleanly
-    // without clipping any trailing characters on the right edge.
+    // Use the exact measured inner terminal width when outer width hasn't changed,
+    // falling back to a conservative scrollbar-safe estimate on the first frame / resize.
+    let outer_avail_w = ui.available_width();
     let scrollbar_reserve = ui.spacing().scroll.bar_width
         + ui.spacing().scroll.bar_inner_margin
         + ui.spacing().scroll.bar_outer_margin;
-    let estimated_inner_w = (ui.available_width() - 16.0 - scrollbar_reserve - 4.0).max(char_width);
+    let estimated_inner_w = match app.pointer_state.last_layout_widths {
+        Some((prev_outer, prev_inner)) if (prev_outer - outer_avail_w).abs() <= 1.5 => {
+            prev_inner.max(cell_width)
+        }
+        _ => (outer_avail_w - 19.0 - scrollbar_reserve).max(cell_width),
+    };
     let view_cols =
-        ((estimated_inner_w / char_width).floor() as usize).clamp(MIN_TERM_COLS, MAX_TERM_COLS);
+        ((estimated_inner_w / cell_width).floor() as usize).clamp(MIN_TERM_COLS, MAX_TERM_COLS);
 
     // Compact terminal header bar (never overlaps UART text)
     ui.horizontal(|ui| {
@@ -331,7 +339,6 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         .terminal
         .build_visual_rows(view_cols, effective_wrap, is_focused);
     let total_visual_rows = visual_rows.len().max(1);
-    let has_horizontal_overflow = !effective_wrap && max_line_cols > view_cols;
     let search_highlight = if app.terminal_search.open && !app.terminal_search.matches.is_empty() {
         Some(SearchHighlight {
             matches: &app.terminal_search.matches,
@@ -344,6 +351,7 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
     let mut first_row_top = ui.cursor().top();
     let mut content_left = ui.cursor().left();
     let mut visible_start = 0usize;
+    let mut rendered_rows: Vec<RenderedVisualRow> = Vec::new();
 
     let scroll_out = egui::Frame::NONE
         .fill(TERMINAL_BG)
@@ -365,17 +373,23 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
                 .auto_shrink([false, false])
                 // Disable drag-to-scroll so mouse drags select text cleanly.
                 .drag_to_scroll(false)
-                // Pause auto-scroll while actively dragging a text selection.
-                .stick_to_bottom(app.auto_scroll && app.drag_anchor.is_none())
+                // Pause auto-scroll immediately while the mouse button is pressed for selection.
+                .stick_to_bottom(app.auto_scroll && !app.pointer_state.active_drag)
                 .show_rows(ui, row_height, total_visual_rows, |ui, row_range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    let min_row_w = if !effective_wrap {
+                        ((max_line_cols.max(view_cols) + 2) as f32) * cell_width
+                    } else {
+                        ui.available_width().max(cell_width)
+                    };
                     if !effective_wrap {
-                        let min_w = ((max_line_cols.max(view_cols) + 2) as f32) * char_width;
-                        ui.set_min_width(min_w);
+                        ui.set_min_width(min_row_w);
                     }
                     visible_start = row_range.start;
                     first_row_top = ui.cursor().top();
                     content_left = ui.cursor().left();
+                    rendered_rows.reserve(row_range.len());
+
                     for vis_idx in row_range {
                         let slice = visual_rows[vis_idx];
                         let job = app
@@ -387,11 +401,55 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
                                 is_focused,
                                 search_highlight,
                             );
-                        ui.add(
-                            egui::Label::new(job)
-                                .selectable(false)
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                        );
+                        let galley = ui.fonts(|f| f.layout_job(job));
+                        let alloc_w = ui.available_width().max(galley.size().x).max(min_row_w);
+                        let (_, row_rect) = ui.allocate_space(egui::vec2(alloc_w, row_height));
+
+                        if ui.is_rect_visible(row_rect) {
+                            let trailing_fill = app
+                                .session
+                                .terminal
+                                .slice_trailing_selection_fill(slice, is_focused);
+                            let text_right_x = row_rect.left() + galley.rect.right().max(0.0);
+                            match trailing_fill {
+                                TrailingSelectionFill::None => {}
+                                TrailingSelectionFill::NewlineCell => {
+                                    let fill_rect = egui::Rect::from_min_max(
+                                        egui::pos2(text_right_x, row_rect.top()),
+                                        egui::pos2(
+                                            (text_right_x + cell_width).min(row_rect.right()),
+                                            row_rect.bottom(),
+                                        ),
+                                    );
+                                    if fill_rect.width() > 0.0 {
+                                        ui.painter().rect_filled(fill_rect, 0.0, SELECTION_BG);
+                                    }
+                                }
+                                TrailingSelectionFill::FullRow => {
+                                    let fill_rect = egui::Rect::from_min_max(
+                                        egui::pos2(text_right_x, row_rect.top()),
+                                        egui::pos2(row_rect.right(), row_rect.bottom()),
+                                    );
+                                    if fill_rect.width() > 0.0 {
+                                        ui.painter().rect_filled(fill_rect, 0.0, SELECTION_BG);
+                                    }
+                                }
+                            }
+
+                            if !galley.is_empty() {
+                                let y_offset = ((row_height - galley.size().y) * 0.5).max(0.0);
+                                let galley_pos =
+                                    egui::pos2(row_rect.left(), row_rect.top() + y_offset);
+                                ui.painter().galley(galley_pos, galley.clone(), TERMINAL_FG);
+                            }
+                        }
+
+                        rendered_rows.push(RenderedVisualRow {
+                            vis_idx,
+                            slice,
+                            rect: row_rect,
+                            galley,
+                        });
                     }
                 })
         })
@@ -417,8 +475,8 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
                 if !effective_wrap {
                     let viewport_w = scroll_out.inner_rect.width();
                     let max_offset_x = (scroll_out.content_size.x - viewport_w).max(0.0);
-                    let match_x = active.col_start as f32 * char_width;
-                    let match_end_x = active.col_end as f32 * char_width;
+                    let match_x = active.col_start as f32 * cell_width;
+                    let match_end_x = active.col_end as f32 * cell_width;
                     if match_x < state.offset.x || match_end_x > state.offset.x + viewport_w {
                         state.offset.x = (match_x - viewport_w * 0.25).clamp(0.0, max_offset_x);
                     }
@@ -429,48 +487,39 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         }
     }
 
-    // Exclude the scrollbar gutters so clicks/drags on scrollbars are not swallowed.
+    // `scroll_out.inner_rect` already excludes non-floating scrollbars in egui;
+    // only reserve the thin overlay strip when floating scrollbars are active and overflowing.
+    let floating_bars = ui.spacing().scroll.floating;
+    let floating_bar_thickness =
+        ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_outer_margin;
+    let has_v_scroll = scroll_out.content_size.y > scroll_out.inner_rect.height() + 0.5;
+    let has_h_scroll =
+        !effective_wrap && scroll_out.content_size.x > scroll_out.inner_rect.width() + 0.5;
     let mut term_rect = scroll_out.inner_rect;
-    if term_rect.width() > scrollbar_reserve + 16.0 {
-        term_rect.max.x -= scrollbar_reserve;
-    }
-    if has_horizontal_overflow && term_rect.height() > scrollbar_reserve + 16.0 {
-        term_rect.max.y -= scrollbar_reserve;
-    }
-
-    // Keep the 2D VT100 screen grid synchronized with the visible terminal pane dimensions.
-    if term_rect.width() > char_width * (MIN_TERM_COLS as f32)
-        && term_rect.height() > row_height * (MIN_TERM_ROWS as f32)
-    {
-        let fit_cols =
-            ((term_rect.width() / char_width).floor() as usize).clamp(MIN_TERM_COLS, MAX_TERM_COLS);
-        let fit_rows = ((term_rect.height() / row_height).floor() as usize)
-            .clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
-        if (fit_rows, fit_cols) != app.session.terminal.size() {
-            app.session.terminal.resize(fit_rows, fit_cols);
-            ctx.request_repaint();
+    if floating_bars {
+        if has_v_scroll && term_rect.width() > floating_bar_thickness + 16.0 {
+            term_rect.max.x -= floating_bar_thickness;
+        }
+        if has_h_scroll && term_rect.height() > floating_bar_thickness + 16.0 {
+            term_rect.max.y -= floating_bar_thickness;
         }
     }
+    app.pointer_state.last_layout_widths = Some((outer_avail_w, term_rect.width()));
+    app.pointer_state.last_first_row_rect = rendered_rows.first().map(|r| r.rect);
 
-    let pos_to_term = |p: egui::Pos2, term: &TerminalBuffer| -> TermPos {
-        let rel_row = ((p.y - first_row_top) / row_height).floor() as isize;
-        let vis_idx =
-            (visible_start as isize + rel_row).clamp(0, (total_visual_rows - 1) as isize) as usize;
-        let slice = visual_rows[vis_idx];
-        let raw_vis_col = ((p.x - content_left).max(0.0) / char_width).round() as usize;
-        let slice_len = slice.col_end.saturating_sub(slice.col_start);
-        let vis_col = if effective_wrap {
-            raw_vis_col.min(slice_len)
-        } else {
-            raw_vis_col
-        };
-        TermPos {
-            row: slice.logical_row,
-            col: (slice.col_start + vis_col).min(term.row_len(slice.logical_row)),
-        }
+    app.pointer_state
+        .sync_evictions(app.session.terminal.evicted_lines());
+
+    let hit_ctx = TerminalHitContext {
+        rendered_rows: &rendered_rows,
+        visual_rows: &visual_rows,
+        visible_start,
+        first_row_top,
+        content_left,
+        cell_width,
+        row_height,
+        effective_wrap,
     };
-
-    let mods = ctx.input(|i| i.modifiers);
 
     let term_interact = ui.interact(term_rect, terminal_id, egui::Sense::click_and_drag());
     if term_interact.hovered() {
@@ -493,125 +542,18 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         }
     }
 
-    if term_interact.triple_clicked_by(egui::PointerButton::Primary) {
-        if let Some(ptr) = term_interact.interact_pointer_pos() {
-            let p = pos_to_term(ptr, &app.session.terminal);
-            app.session.terminal.select_line(p.row);
-            app.drag_anchor = None;
-            app.selection_anchor = Some(TermPos { row: p.row, col: 0 });
-            if let Some(sel) = app.session.terminal.selected_text() {
-                app.sync_primary_selection(&sel);
-            }
-            ctx.memory_mut(|m| m.request_focus(terminal_id));
-            app.terminal_focused = true;
-        }
-    } else if term_interact.double_clicked_by(egui::PointerButton::Primary) {
-        if let Some(ptr) = term_interact.interact_pointer_pos() {
-            let p = pos_to_term(ptr, &app.session.terminal);
-            app.session.terminal.select_word_at(p);
-            app.drag_anchor = None;
-            app.selection_anchor = Some(p);
-            if let Some(sel) = app.session.terminal.selected_text() {
-                app.sync_primary_selection(&sel);
-            }
-            ctx.memory_mut(|m| m.request_focus(terminal_id));
-            app.terminal_focused = true;
-        }
-    } else if term_interact.drag_started_by(egui::PointerButton::Primary) {
-        let origin = ctx
-            .input(|i| i.pointer.press_origin())
-            .or_else(|| term_interact.interact_pointer_pos());
-        if let Some(start_ptr) = origin {
-            let anchor = pos_to_term(start_ptr, &app.session.terminal);
-            let head = term_interact
-                .interact_pointer_pos()
-                .map(|p| pos_to_term(p, &app.session.terminal))
-                .unwrap_or(anchor);
-            app.drag_anchor = Some(anchor);
-            app.selection_anchor = Some(anchor);
-            app.session.terminal.set_selection(anchor, head);
-            ctx.memory_mut(|m| m.request_focus(terminal_id));
-            app.terminal_focused = true;
-        }
-    } else if term_interact.dragged_by(egui::PointerButton::Primary) {
-        let ptr = term_interact
-            .interact_pointer_pos()
-            .or_else(|| ctx.input(|i| i.pointer.hover_pos()));
-        if let (Some(anchor), Some(ptr)) = (app.drag_anchor, ptr) {
-            let head = pos_to_term(ptr, &app.session.terminal);
-            app.session.terminal.set_selection(anchor, head);
-
-            // Auto-scroll when dragging outside the visible terminal pane
-            // so users can easily select across many lines or long unwrapped lines.
-            let scroll_step_y = if ptr.y < term_rect.top() {
-                -((term_rect.top() - ptr.y).min(48.0) * 0.5).max(row_height * 0.5)
-            } else if ptr.y > term_rect.bottom() {
-                ((ptr.y - term_rect.bottom()).min(48.0) * 0.5).max(row_height * 0.5)
-            } else {
-                0.0
-            };
-            let scroll_step_x = if !effective_wrap {
-                if ptr.x < term_rect.left() {
-                    -((term_rect.left() - ptr.x).min(64.0) * 0.5).max(char_width * 2.0)
-                } else if ptr.x > term_rect.right() {
-                    ((ptr.x - term_rect.right()).min(64.0) * 0.5).max(char_width * 2.0)
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-            if scroll_step_y.abs() > f32::EPSILON || scroll_step_x.abs() > f32::EPSILON {
-                let max_offset_y =
-                    (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
-                let max_offset_x =
-                    (scroll_out.content_size.x - scroll_out.inner_rect.width()).max(0.0);
-                let mut state = scroll_out.state;
-                state.offset.y = (state.offset.y + scroll_step_y).clamp(0.0, max_offset_y);
-                state.offset.x = (state.offset.x + scroll_step_x).clamp(0.0, max_offset_x);
-                state.store(ctx, scroll_out.id);
-                ctx.request_repaint();
-            }
-        }
-    } else if term_interact.clicked_by(egui::PointerButton::Primary) {
-        if let Some(ptr) = term_interact.interact_pointer_pos() {
-            let p = pos_to_term(ptr, &app.session.terminal);
-            if mods.shift {
-                if let Some(anchor) = app.selection_anchor {
-                    app.session.terminal.set_selection(anchor, p);
-                    if let Some(sel) = app.session.terminal.selected_text() {
-                        app.sync_primary_selection(&sel);
-                    }
-                } else {
-                    app.selection_anchor = Some(p);
-                }
-            } else {
-                app.session.terminal.clear_selection();
-                app.selection_anchor = Some(p);
-            }
-        } else {
-            app.session.terminal.clear_selection();
-        }
-        ctx.memory_mut(|m| m.request_focus(terminal_id));
-        app.terminal_focused = true;
-    }
-
-    if term_interact.drag_stopped() {
-        app.drag_anchor = None;
-        if let Some(sel) = app.session.terminal.selected_text() {
-            app.sync_primary_selection(&sel);
-        }
-    }
+    let was_popup_open = term_interact.context_menu_opened() || ctx.memory(|m| m.any_popup_open());
 
     // Middle mouse button (scroll-wheel click): paste immediately on press
     // so slight wheel jitter never cancels the click.
-    let middle_pressed_in_term = ctx.input(|i| {
-        i.pointer.button_pressed(egui::PointerButton::Middle)
-            && i.pointer
-                .interact_pos()
-                .or_else(|| i.pointer.hover_pos())
-                .is_some_and(|p| term_rect.contains(p))
-    });
+    let middle_pressed_in_term = !was_popup_open
+        && ctx.input(|i| {
+            i.pointer.button_pressed(egui::PointerButton::Middle)
+                && i.pointer
+                    .interact_pos()
+                    .or_else(|| i.pointer.hover_pos())
+                    .is_some_and(|p| term_rect.contains(p))
+        });
     if middle_pressed_in_term {
         paste_middle_click(app, ctx, terminal_id, line_ending);
     }
@@ -677,6 +619,33 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         }
     });
 
+    let mods = ctx.input(|i| i.modifiers);
+    handle_terminal_pointer_selection(
+        ctx,
+        app,
+        terminal_id,
+        term_rect,
+        &term_interact,
+        was_popup_open,
+        &scroll_out,
+        &hit_ctx,
+    );
+
+    // Keep the 2D VT100 screen grid synchronized with the visible terminal pane dimensions
+    // (after pointer hit-testing so `rendered_rows` indices match `terminal` 1:1 on resize frames).
+    if term_rect.width() > cell_width * (MIN_TERM_COLS as f32)
+        && term_rect.height() > row_height * (MIN_TERM_ROWS as f32)
+    {
+        let fit_cols =
+            ((term_rect.width() / cell_width).floor() as usize).clamp(MIN_TERM_COLS, MAX_TERM_COLS);
+        let fit_rows = ((term_rect.height() / row_height).floor() as usize)
+            .clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
+        if (fit_rows, fit_cols) != app.session.terminal.size() {
+            app.session.terminal.resize(fit_rows, fit_cols);
+            ctx.request_repaint();
+        }
+    }
+
     let events = ctx.input(|i| i.events.clone());
     let mut paste_consumed = false;
 
@@ -735,6 +704,575 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
                 }
                 TerminalInputAction::None => {}
             }
+        }
+    }
+}
+
+/// Maximum interval (seconds) between consecutive primary presses for double/triple-click.
+const MULTI_CLICK_MAX_INTERVAL_SEC: f64 = 0.45;
+
+/// Maximum pointer distance (points) between consecutive presses for double/triple-click.
+const MULTI_CLICK_MAX_DIST: f32 = 8.0;
+
+struct RenderedVisualRow {
+    vis_idx: usize,
+    slice: VisualRowSlice,
+    rect: egui::Rect,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+struct CellHit {
+    pos: TermPos,
+    drag_pos: TermPos,
+    in_text: bool,
+    in_row_y: bool,
+}
+
+struct TerminalHitContext<'a> {
+    rendered_rows: &'a [RenderedVisualRow],
+    visual_rows: &'a [VisualRowSlice],
+    visible_start: usize,
+    first_row_top: f32,
+    content_left: f32,
+    cell_width: f32,
+    row_height: f32,
+    effective_wrap: bool,
+}
+
+impl<'a> TerminalHitContext<'a> {
+    /// Map screen pointer position `p` to an exact character boundary (`0..=row_len`)
+    /// using the laid-out `Galley` glyph midpoints for visible rows.
+    fn hit_test_caret(&self, p: egui::Pos2, term: &TerminalBuffer) -> TermPos {
+        let total_visual_rows = self.visual_rows.len();
+        if total_visual_rows == 0 {
+            return TermPos { row: 0, col: 0 };
+        }
+
+        if let (Some(first), Some(last)) = (self.rendered_rows.first(), self.rendered_rows.last()) {
+            if p.y < first.rect.top() {
+                if first.vis_idx == 0 {
+                    return TermPos {
+                        row: self.visual_rows[0].logical_row,
+                        col: 0,
+                    };
+                }
+                let rows_above =
+                    (((first.rect.top() - p.y) / self.row_height).ceil() as usize).max(1);
+                let vis_idx = first.vis_idx.saturating_sub(rows_above);
+                return self.fallback_caret_in_slice(self.visual_rows[vis_idx], p.x, term);
+            }
+
+            if p.y >= last.rect.bottom() {
+                let rows_below =
+                    (((p.y - last.rect.bottom()) / self.row_height).floor() as usize) + 1;
+                let raw_vis_idx = last.vis_idx + rows_below;
+                if raw_vis_idx >= total_visual_rows {
+                    let last_slice = self.visual_rows[total_visual_rows - 1];
+                    return TermPos {
+                        row: last_slice.logical_row,
+                        col: term.row_len(last_slice.logical_row),
+                    };
+                }
+                return self.fallback_caret_in_slice(self.visual_rows[raw_vis_idx], p.x, term);
+            }
+
+            let idx = self
+                .rendered_rows
+                .partition_point(|r| r.rect.bottom() <= p.y)
+                .min(self.rendered_rows.len() - 1);
+            let r = &self.rendered_rows[idx];
+            let row_len = term.row_len(r.slice.logical_row);
+            let slice_len = r.slice.col_end.saturating_sub(r.slice.col_start);
+            let local_x = p.x - r.rect.left();
+            if local_x <= 0.0 {
+                return TermPos {
+                    row: r.slice.logical_row,
+                    col: r.slice.col_start.min(row_len),
+                };
+            }
+            if let Some(g_row) = r.galley.rows.first() {
+                if !g_row.glyphs.is_empty() {
+                    let g_col = g_row.char_at(local_x);
+                    let vis_col = if self.effective_wrap {
+                        g_col.min(slice_len)
+                    } else {
+                        g_col
+                    };
+                    return TermPos {
+                        row: r.slice.logical_row,
+                        col: (r.slice.col_start + vis_col).min(row_len),
+                    };
+                }
+            }
+            return TermPos {
+                row: r.slice.logical_row,
+                col: r.slice.col_start.min(row_len),
+            };
+        }
+
+        let rel_row = ((p.y - self.first_row_top) / self.row_height).floor() as isize;
+        let vis_idx = (self.visible_start as isize + rel_row)
+            .clamp(0, (total_visual_rows - 1) as isize) as usize;
+        self.fallback_caret_in_slice(self.visual_rows[vis_idx], p.x, term)
+    }
+
+    /// Map screen pointer position `p` to the character cell whose bounding box contains `p`
+    /// (used for double-click word/cluster selection and triple-click line selection).
+    fn hit_test_cell(&self, p: egui::Pos2, term: &TerminalBuffer) -> CellHit {
+        let total_visual_rows = self.visual_rows.len();
+        if total_visual_rows == 0 {
+            return CellHit {
+                pos: TermPos { row: 0, col: 0 },
+                drag_pos: TermPos { row: 0, col: 0 },
+                in_text: false,
+                in_row_y: false,
+            };
+        }
+
+        if let (Some(first), Some(last)) = (self.rendered_rows.first(), self.rendered_rows.last()) {
+            if p.y < first.rect.top() {
+                if first.vis_idx == 0 {
+                    let row0 = self.visual_rows[0].logical_row;
+                    return CellHit {
+                        pos: TermPos { row: row0, col: 0 },
+                        drag_pos: TermPos { row: row0, col: 0 },
+                        in_text: false,
+                        in_row_y: false,
+                    };
+                }
+                let rows_above =
+                    (((first.rect.top() - p.y) / self.row_height).ceil() as usize).max(1);
+                let vis_idx = first.vis_idx.saturating_sub(rows_above);
+                return self.fallback_cell_in_slice(self.visual_rows[vis_idx], p.x, term, true);
+            }
+
+            if p.y >= last.rect.bottom() {
+                let rows_below =
+                    (((p.y - last.rect.bottom()) / self.row_height).floor() as usize) + 1;
+                let raw_vis_idx = last.vis_idx + rows_below;
+                if raw_vis_idx >= total_visual_rows {
+                    let last_row = self.visual_rows[total_visual_rows - 1].logical_row;
+                    let end_col = term.row_len(last_row);
+                    return CellHit {
+                        pos: TermPos {
+                            row: last_row,
+                            col: end_col.saturating_sub(1),
+                        },
+                        drag_pos: TermPos {
+                            row: last_row,
+                            col: end_col,
+                        },
+                        in_text: false,
+                        in_row_y: false,
+                    };
+                }
+                return self.fallback_cell_in_slice(self.visual_rows[raw_vis_idx], p.x, term, true);
+            }
+
+            let idx = self
+                .rendered_rows
+                .partition_point(|r| r.rect.bottom() <= p.y)
+                .min(self.rendered_rows.len() - 1);
+            let r = &self.rendered_rows[idx];
+            let logical_row = r.slice.logical_row;
+            let row_len = term.row_len(logical_row);
+            let local_x = p.x - r.rect.left();
+
+            if row_len == 0 {
+                return CellHit {
+                    pos: TermPos {
+                        row: logical_row,
+                        col: 0,
+                    },
+                    drag_pos: TermPos {
+                        row: logical_row,
+                        col: 0,
+                    },
+                    in_text: false,
+                    in_row_y: true,
+                };
+            }
+            if local_x < 0.0 {
+                return CellHit {
+                    pos: TermPos {
+                        row: logical_row,
+                        col: r.slice.col_start.min(row_len - 1),
+                    },
+                    drag_pos: TermPos {
+                        row: logical_row,
+                        col: r.slice.col_start.min(row_len),
+                    },
+                    in_text: false,
+                    in_row_y: true,
+                };
+            }
+            if let Some(g_row) = r.galley.rows.first() {
+                for (i, glyph) in g_row.glyphs.iter().enumerate() {
+                    if local_x < glyph.max_x() {
+                        let col = r.slice.col_start + i;
+                        if col < row_len {
+                            return CellHit {
+                                pos: TermPos {
+                                    row: logical_row,
+                                    col,
+                                },
+                                drag_pos: TermPos {
+                                    row: logical_row,
+                                    col,
+                                },
+                                in_text: true,
+                                in_row_y: true,
+                            };
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let slice_text_end = r.slice.col_end.min(row_len);
+            return CellHit {
+                pos: TermPos {
+                    row: logical_row,
+                    col: slice_text_end.saturating_sub(1),
+                },
+                drag_pos: TermPos {
+                    row: logical_row,
+                    col: slice_text_end,
+                },
+                in_text: false,
+                in_row_y: true,
+            };
+        }
+
+        let rel_row = ((p.y - self.first_row_top) / self.row_height).floor() as isize;
+        let vis_idx = (self.visible_start as isize + rel_row)
+            .clamp(0, (total_visual_rows - 1) as isize) as usize;
+        self.fallback_cell_in_slice(self.visual_rows[vis_idx], p.x, term, true)
+    }
+
+    fn fallback_caret_in_slice(
+        &self,
+        slice: VisualRowSlice,
+        x: f32,
+        term: &TerminalBuffer,
+    ) -> TermPos {
+        let raw_vis_col = ((x - self.content_left).max(0.0) / self.cell_width).round() as usize;
+        let slice_len = slice.col_end.saturating_sub(slice.col_start);
+        let vis_col = if self.effective_wrap {
+            raw_vis_col.min(slice_len)
+        } else {
+            raw_vis_col
+        };
+        TermPos {
+            row: slice.logical_row,
+            col: (slice.col_start + vis_col).min(term.row_len(slice.logical_row)),
+        }
+    }
+
+    fn fallback_cell_in_slice(
+        &self,
+        slice: VisualRowSlice,
+        x: f32,
+        term: &TerminalBuffer,
+        in_row_y: bool,
+    ) -> CellHit {
+        let row_len = term.row_len(slice.logical_row);
+        if row_len == 0 {
+            return CellHit {
+                pos: TermPos {
+                    row: slice.logical_row,
+                    col: 0,
+                },
+                drag_pos: TermPos {
+                    row: slice.logical_row,
+                    col: 0,
+                },
+                in_text: false,
+                in_row_y,
+            };
+        }
+        let local_x = x - self.content_left;
+        if local_x < 0.0 {
+            return CellHit {
+                pos: TermPos {
+                    row: slice.logical_row,
+                    col: slice.col_start.min(row_len - 1),
+                },
+                drag_pos: TermPos {
+                    row: slice.logical_row,
+                    col: slice.col_start.min(row_len),
+                },
+                in_text: false,
+                in_row_y,
+            };
+        }
+        let raw_vis_col = (local_x / self.cell_width).floor() as usize;
+        let col = slice.col_start + raw_vis_col;
+        let slice_text_end = slice.col_end.min(row_len);
+        if col < slice_text_end {
+            CellHit {
+                pos: TermPos {
+                    row: slice.logical_row,
+                    col,
+                },
+                drag_pos: TermPos {
+                    row: slice.logical_row,
+                    col,
+                },
+                in_text: true,
+                in_row_y,
+            }
+        } else {
+            CellHit {
+                pos: TermPos {
+                    row: slice.logical_row,
+                    col: slice_text_end.saturating_sub(1),
+                },
+                drag_pos: TermPos {
+                    row: slice.logical_row,
+                    col: slice_text_end,
+                },
+                in_text: false,
+                in_row_y,
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_terminal_pointer_selection(
+    ctx: &egui::Context,
+    app: &mut SerialBrokerApp,
+    terminal_id: egui::Id,
+    term_rect: egui::Rect,
+    term_interact: &egui::Response,
+    was_popup_open: bool,
+    scroll_out: &egui::scroll_area::ScrollAreaOutput<()>,
+    hit_ctx: &TerminalHitContext<'_>,
+) {
+    let (
+        now_time,
+        primary_pressed,
+        primary_down,
+        primary_released,
+        pointer_pos,
+        press_origin,
+        mods,
+    ) = ctx.input(|i| {
+        (
+            i.time,
+            i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.button_down(egui::PointerButton::Primary),
+            i.pointer.button_released(egui::PointerButton::Primary),
+            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+            i.pointer.press_origin(),
+            i.modifiers,
+        )
+    });
+
+    let press_on_terminal = primary_pressed
+        && !was_popup_open
+        && app.dialog.is_none()
+        && (term_interact.hovered()
+            || term_interact.is_pointer_button_down_on()
+            || term_interact.contains_pointer())
+        && press_origin
+            .or(pointer_pos)
+            .is_some_and(|p| term_rect.contains(p));
+
+    if press_on_terminal {
+        if let Some(ptr) = press_origin.or(pointer_pos) {
+            ctx.memory_mut(|m| m.request_focus(terminal_id));
+            app.terminal_focused = true;
+
+            let streak = if !mods.shift {
+                match (
+                    app.pointer_state.last_press_time,
+                    app.pointer_state.last_press_pos,
+                ) {
+                    (Some(prev_t), Some(prev_p))
+                        if (now_time - prev_t) >= 0.0
+                            && (now_time - prev_t) <= MULTI_CLICK_MAX_INTERVAL_SEC
+                            && prev_p.distance(ptr) <= MULTI_CLICK_MAX_DIST =>
+                    {
+                        (app.pointer_state.click_streak % 3) + 1
+                    }
+                    _ => 1,
+                }
+            } else {
+                1
+            };
+
+            app.pointer_state.last_press_time = Some(now_time);
+            app.pointer_state.last_press_pos = Some(ptr);
+            app.pointer_state.click_streak = streak;
+            app.pointer_state.anchor_evicted_base = app.session.terminal.evicted_lines();
+
+            match streak {
+                1 => {
+                    let caret = hit_ctx.hit_test_caret(ptr, &app.session.terminal);
+                    app.pointer_state.granularity = SelectionGranularity::Char;
+                    app.pointer_state.active_drag = true;
+                    app.pointer_state.word_anchor_in_text = false;
+
+                    if mods.shift {
+                        let base_anchor =
+                            if let Some(existing_sel) = app.session.terminal.selection() {
+                                if !existing_sel.is_empty() {
+                                    let (sel_start, sel_end) = existing_sel.ordered();
+                                    if caret < sel_start {
+                                        sel_end
+                                    } else {
+                                        sel_start
+                                    }
+                                } else {
+                                    app.pointer_state.anchor.unwrap_or(caret)
+                                }
+                            } else {
+                                app.pointer_state.anchor.unwrap_or(caret)
+                            };
+                        app.pointer_state.anchor = Some(base_anchor);
+                        if base_anchor == caret {
+                            app.session.terminal.clear_selection();
+                        } else {
+                            app.session.terminal.set_selection(base_anchor, caret);
+                        }
+                    } else {
+                        app.pointer_state.anchor = Some(caret);
+                        app.session.terminal.clear_selection();
+                        if let Some(cur_ptr) = pointer_pos {
+                            if cur_ptr != ptr {
+                                update_drag_selection(app, hit_ctx, caret, cur_ptr);
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    let cell = hit_ctx.hit_test_cell(ptr, &app.session.terminal);
+                    app.pointer_state.granularity = SelectionGranularity::Word;
+                    app.pointer_state.active_drag = true;
+                    app.pointer_state.word_anchor_in_text = cell.in_text;
+                    app.pointer_state.anchor = Some(if cell.in_text {
+                        cell.pos
+                    } else {
+                        cell.drag_pos
+                    });
+                    if cell.in_text {
+                        app.session.terminal.select_word_at(cell.pos);
+                        if let Some(sel) = app.session.terminal.selected_text() {
+                            app.sync_primary_selection(&sel);
+                        }
+                    } else {
+                        app.session.terminal.clear_selection();
+                    }
+                }
+                _ => {
+                    let cell = hit_ctx.hit_test_cell(ptr, &app.session.terminal);
+                    app.pointer_state.granularity = SelectionGranularity::Line;
+                    app.pointer_state.word_anchor_in_text = false;
+                    if cell.in_row_y {
+                        app.pointer_state.active_drag = true;
+                        app.pointer_state.anchor = Some(TermPos {
+                            row: cell.pos.row,
+                            col: 0,
+                        });
+                        app.session.terminal.select_line(cell.pos.row);
+                        if let Some(sel) = app.session.terminal.selected_text() {
+                            app.sync_primary_selection(&sel);
+                        }
+                    } else {
+                        app.pointer_state.active_drag = false;
+                        app.session.terminal.clear_selection();
+                    }
+                }
+            }
+        }
+    } else if app.pointer_state.active_drag && primary_down {
+        if let (Some(anchor), Some(ptr)) = (app.pointer_state.anchor, pointer_pos) {
+            update_drag_selection(app, hit_ctx, anchor, ptr);
+
+            // Auto-scroll smoothly when dragging outside the visible terminal pane.
+            let scroll_step_y = if ptr.y < term_rect.top() {
+                -((term_rect.top() - ptr.y).min(64.0) * 0.5).max(hit_ctx.row_height * 0.4)
+            } else if ptr.y > term_rect.bottom() {
+                ((ptr.y - term_rect.bottom()).min(64.0) * 0.5).max(hit_ctx.row_height * 0.4)
+            } else {
+                0.0
+            };
+            let scroll_step_x = if !hit_ctx.effective_wrap {
+                if ptr.x < term_rect.left() {
+                    -((term_rect.left() - ptr.x).min(80.0) * 0.5).max(hit_ctx.cell_width * 1.5)
+                } else if ptr.x > term_rect.right() {
+                    ((ptr.x - term_rect.right()).min(80.0) * 0.5).max(hit_ctx.cell_width * 1.5)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            if scroll_step_y.abs() > f32::EPSILON || scroll_step_x.abs() > f32::EPSILON {
+                let max_offset_y =
+                    (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                let max_offset_x =
+                    (scroll_out.content_size.x - scroll_out.inner_rect.width()).max(0.0);
+                let mut state = scroll_out.state;
+                state.offset.y = (state.offset.y + scroll_step_y).clamp(0.0, max_offset_y);
+                state.offset.x = (state.offset.x + scroll_step_x).clamp(0.0, max_offset_x);
+                state.store(ctx, scroll_out.id);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    if app.pointer_state.active_drag && (!primary_down || primary_released) {
+        if primary_released {
+            if let (Some(anchor), Some(ptr)) = (app.pointer_state.anchor, pointer_pos) {
+                update_drag_selection(app, hit_ctx, anchor, ptr);
+            }
+        }
+        app.pointer_state.active_drag = false;
+        if let Some(sel) = app.session.terminal.selected_text() {
+            app.sync_primary_selection(&sel);
+        }
+    }
+}
+
+fn update_drag_selection(
+    app: &mut SerialBrokerApp,
+    hit_ctx: &TerminalHitContext<'_>,
+    anchor: TermPos,
+    ptr: egui::Pos2,
+) {
+    match app.pointer_state.granularity {
+        SelectionGranularity::Char => {
+            let head = hit_ctx.hit_test_caret(ptr, &app.session.terminal);
+            if head == anchor {
+                app.session.terminal.clear_selection();
+            } else {
+                app.session.terminal.set_selection(anchor, head);
+            }
+        }
+        SelectionGranularity::Word => {
+            let head_cell = hit_ctx.hit_test_cell(ptr, &app.session.terminal);
+            if !app.pointer_state.word_anchor_in_text
+                && !head_cell.in_text
+                && head_cell.drag_pos == anchor
+            {
+                app.session.terminal.clear_selection();
+            } else {
+                let head_target = if head_cell.in_text {
+                    head_cell.pos
+                } else {
+                    head_cell.drag_pos
+                };
+                app.session.terminal.set_word_selection(anchor, head_target);
+            }
+        }
+        SelectionGranularity::Line => {
+            let head_cell = hit_ctx.hit_test_cell(ptr, &app.session.terminal);
+            app.session
+                .terminal
+                .set_line_selection(anchor.row, head_cell.pos.row);
         }
     }
 }
@@ -912,5 +1450,304 @@ fn render_terminal_search_bar(
         if keep_search_focus {
             ctx.memory_mut(|m| m.request_focus(search_input_id));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fonts::configure_fonts;
+
+    fn run_pointer_frame(
+        ctx: &egui::Context,
+        app: &mut SerialBrokerApp,
+        time: f64,
+        events: Vec<egui::Event>,
+        modifiers: egui::Modifiers,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 800.0),
+            )),
+            time: Some(time),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.render_ui(ctx);
+        });
+    }
+
+    #[test]
+    fn headless_mouse_hit_testing_and_multiclick_selection_are_pixel_accurate() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+
+        let mut app = SerialBrokerApp::new_headless(60);
+        // Font size 14.0 previously caused >0.4px/char cumulative drift between
+        // `Fonts::glyph_width` and `Galley` pixel-rounded advances (>4 chars off at col 85).
+        app.config.ui.terminal_font_size = 14.0;
+        app.config.ui.terminal_wrap = false;
+
+        let prefix_85 = "0123456789".repeat(8) + "01234 ";
+        let line0 = format!("{prefix_85}TARGET_85 tail_token");
+        let line1 = "Tiếng Việt ─ 摘要：{\"ip\":\"192.168.1.42\",\"port\":2999}";
+        let line2 = "alpha beta gamma";
+        app.session
+            .terminal
+            .push_bytes(format!("{line0}\r\n{line1}\r\n{line2}").as_bytes());
+
+        // Warm-up layout frame to measure exact Galley positions and row_rect.
+        run_pointer_frame(&ctx, &mut app, 0.0, Vec::new(), egui::Modifiers::NONE);
+        run_pointer_frame(&ctx, &mut app, 0.02, Vec::new(), egui::Modifiers::NONE);
+
+        let row0_rect = app
+            .pointer_state
+            .last_first_row_rect
+            .expect("row 0 rendered");
+        let row_h = row0_rect.height();
+        let font_id = egui::FontId::monospace(14.0);
+
+        let galley_for_row = |app: &SerialBrokerApp, row: usize| -> std::sync::Arc<egui::Galley> {
+            let job = app
+                .session
+                .terminal
+                .build_row_layout_job(row, &font_id, false);
+            ctx.fonts(|f| f.layout_job(job))
+        };
+
+        // 1. Far-column drag selection (`TARGET_85` at col 86..95): must match to the exact char!
+        let g0 = galley_for_row(&app, 0);
+        let glyphs0 = &g0.rows[0].glyphs;
+        let target_start_col = 86;
+        let target_end_col = 95; // exclusive (`TARGET_85` is 9 chars)
+        let start_x = row0_rect.left() + glyphs0[target_start_col].pos.x + 1.0;
+        let end_x = row0_rect.left() + glyphs0[target_end_col - 1].max_x() - 1.0;
+        let y0 = row0_rect.center().y;
+
+        run_pointer_frame(
+            &ctx,
+            &mut app,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(start_x, y0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(start_x, y0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        run_pointer_frame(
+            &ctx,
+            &mut app,
+            1.05,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(end_x, y0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(end_x, y0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            app.session.terminal.selected_text().as_deref(),
+            Some("TARGET_85")
+        );
+
+        // 2. Sub-6px single-character drag (across just 1 character `'b'` in `"beta"` on row 2):
+        // must NOT be swallowed by egui's 6px click-vs-drag hysteresis!
+        let g2 = galley_for_row(&app, 2);
+        let glyphs2 = &g2.rows[0].glyphs;
+        let b_glyph = &glyphs2[6]; // 'b' of "beta"
+        let y2 = row0_rect.top() + row_h * 2.5;
+        let b_left = row0_rect.left() + b_glyph.pos.x + 1.0;
+        let b_right = row0_rect.left() + b_glyph.max_x() - 1.0;
+        assert!(
+            (b_right - b_left) < 7.0,
+            "single char drag distance is small"
+        );
+
+        run_pointer_frame(
+            &ctx,
+            &mut app,
+            2.0,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(b_left, y2)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(b_left, y2),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        run_pointer_frame(
+            &ctx,
+            &mut app,
+            2.04,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(b_right, y2)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(b_right, y2),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.session.terminal.selected_text().as_deref(), Some("b"));
+
+        // 3. Mixed Vietnamese + box-drawing + CJK row (row 1): double-click on `"192.168.1.42"`
+        // hits the exact IPv4 cluster despite mixed-width preceding glyphs!
+        let g1 = galley_for_row(&app, 1);
+        let glyphs1 = &g1.rows[0].glyphs;
+        let ip_char_col = line1[..line1.find("192.168.1.42").unwrap()].chars().count();
+        // Click on the RIGHTMOST 90% of the final character `'2'` of `192.168.1.42`
+        // (previously `.round()` rounded into `"` after `2`!).
+        let ip_last_glyph = &glyphs1[ip_char_col + "192.168.1.42".len() - 1];
+        let ip_right_edge_x =
+            row0_rect.left() + ip_last_glyph.pos.x + ip_last_glyph.advance_width * 0.9;
+        let y1 = row0_rect.top() + row_h * 1.5;
+
+        // Click 1
+        run_pointer_frame(
+            &ctx,
+            &mut app,
+            3.0,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(ip_right_edge_x, y1)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(ip_right_edge_x, y1),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(ip_right_edge_x, y1),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        // Click 2 (380ms later — comfortable human cadence) + drag onto `2999`!
+        let port_char_col = line1[..line1.find("2999").unwrap()].chars().count();
+        let port_mid_x = row0_rect.left() + glyphs1[port_char_col + 1].pos.x + 2.0;
+
+        run_pointer_frame(
+            &ctx,
+            &mut app,
+            3.38,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(ip_right_edge_x, y1),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        // Immediately on 2nd press (before release or drag), the IPv4 cluster is selected!
+        assert_eq!(
+            app.session.terminal.selected_text().as_deref(),
+            Some("192.168.1.42")
+        );
+
+        // Dragging while holding 2nd press expands word-by-word to include `2999`!
+        run_pointer_frame(
+            &ctx,
+            &mut app,
+            3.42,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(port_mid_x, y1)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(port_mid_x, y1),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            app.session.terminal.selected_text().as_deref(),
+            Some(r#"192.168.1.42","port":2999"#)
+        );
+
+        // 4. Triple-click on row 2 + drag up to row 1 selects both full lines!
+        let x2 = row0_rect.left() + glyphs2[1].pos.x + 2.0;
+        for (idx, t) in [5.0, 5.35].into_iter().enumerate() {
+            let _ = idx;
+            run_pointer_frame(
+                &ctx,
+                &mut app,
+                t,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(x2, y2)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(x2, y2),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(x2, y2),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                egui::Modifiers::NONE,
+            );
+        }
+        // 3rd press -> immediate full-line selection of row 2
+        run_pointer_frame(
+            &ctx,
+            &mut app,
+            5.70,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(x2, y2),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(app.session.terminal.selected_text().as_deref(), Some(line2));
+        assert_eq!(
+            app.session.terminal.selection().map(|s| s.granularity),
+            Some(SelectionGranularity::Line)
+        );
+
+        // Drag 3rd press upward to row 1 and release -> full lines 1 and 2 selected!
+        run_pointer_frame(
+            &ctx,
+            &mut app,
+            5.75,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(x2, y1)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(x2, y1),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            app.session.terminal.selected_text().as_deref(),
+            Some(format!("{line1}\n{line2}").as_str())
+        );
     }
 }

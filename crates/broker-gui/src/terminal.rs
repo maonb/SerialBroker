@@ -40,7 +40,7 @@ const CURSOR_BG: egui::Color32 = egui::Color32::from_rgb(56, 189, 248);
 const CURSOR_FG: egui::Color32 = egui::Color32::from_rgb(13, 17, 23);
 
 /// Mouse text selection highlight background color.
-const SELECTION_BG: egui::Color32 = egui::Color32::from_rgb(38, 79, 120);
+pub const SELECTION_BG: egui::Color32 = egui::Color32::from_rgb(38, 79, 120);
 
 /// Search match highlight colors (non-active matches).
 const SEARCH_MATCH_BG: egui::Color32 = egui::Color32::from_rgb(97, 74, 24);
@@ -72,11 +72,31 @@ pub struct TermPos {
     pub col: usize,
 }
 
+/// Granularity of an active mouse text selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectionGranularity {
+    #[default]
+    Char,
+    Word,
+    Line,
+}
+
+/// Visual selection fill to paint after the last character of a rendered row slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrailingSelectionFill {
+    None,
+    /// Highlight 1 cell past the end of text to indicate the row's newline is selected.
+    NewlineCell,
+    /// Highlight across the full remaining width of the terminal row (triple-click line select).
+    FullRow,
+}
+
 /// Active mouse text selection range inside `TerminalBuffer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSelection {
     pub anchor: TermPos,
     pub head: TermPos,
+    pub granularity: SelectionGranularity,
 }
 
 impl TerminalSelection {
@@ -89,9 +109,9 @@ impl TerminalSelection {
         }
     }
 
-    /// Returns true if the selection covers zero characters.
+    /// Returns true if the selection covers nothing.
     pub fn is_empty(self) -> bool {
-        self.anchor == self.head
+        self.granularity != SelectionGranularity::Line && self.anchor == self.head
     }
 }
 
@@ -281,9 +301,10 @@ impl ScreenGrid {
         new_rows: usize,
         new_cols: usize,
         mut scrollback_sink: Option<&mut VecDeque<ScrollbackLine>>,
-    ) {
+    ) -> usize {
         let new_rows = new_rows.clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
         let new_cols = new_cols.clamp(MIN_TERM_COLS, MAX_TERM_COLS);
+        let mut evicted = 0usize;
 
         if new_cols != self.cols {
             for row in &mut self.cells {
@@ -304,7 +325,9 @@ impl ScreenGrid {
             if overflow > 0 {
                 if let Some(ref mut sb) = scrollback_sink {
                     for row in self.cells.iter().take(overflow) {
-                        push_scrollback_row(sb, row);
+                        if push_scrollback_row(sb, row) {
+                            evicted += 1;
+                        }
                     }
                 }
                 self.cells.drain(0..overflow);
@@ -329,6 +352,7 @@ impl ScreenGrid {
         };
         self.cursor_col = self.cursor_col.min(max_col);
         self.pending_wrap = false;
+        evicted
     }
 
     fn visible_row_count(&self) -> usize {
@@ -350,24 +374,28 @@ impl ScreenGrid {
         count: usize,
         bg: egui::Color32,
         mut scrollback_sink: Option<&mut VecDeque<ScrollbackLine>>,
-    ) {
+    ) -> usize {
         let top = self.scroll_top.min(self.rows.saturating_sub(1));
         let bottom = self.scroll_bottom.min(self.rows.saturating_sub(1));
         if top > bottom {
-            return;
+            return 0;
         }
         let region_len = bottom - top + 1;
         let n = count.min(region_len);
+        let mut evicted = 0usize;
         for _ in 0..n {
             let removed = self.cells.remove(top);
             if top == 0 {
                 if let Some(ref mut sb) = scrollback_sink {
-                    push_scrollback_row(sb, &removed);
+                    if push_scrollback_row(sb, &removed) {
+                        evicted += 1;
+                    }
                 }
             }
             self.cells
                 .insert(bottom, vec![TermCell::blank(bg); self.cols]);
         }
+        evicted
     }
 
     fn scroll_down_region(&mut self, count: usize, bg: egui::Color32) {
@@ -385,16 +413,20 @@ impl ScreenGrid {
     }
 }
 
-fn push_scrollback_row(scrollback: &mut VecDeque<ScrollbackLine>, row: &[TermCell]) {
-    if scrollback.len() >= MAX_TERMINAL_LINES {
+fn push_scrollback_row(scrollback: &mut VecDeque<ScrollbackLine>, row: &[TermCell]) -> bool {
+    let evicted = if scrollback.len() >= MAX_TERMINAL_LINES {
         scrollback.pop_front();
-    }
+        true
+    } else {
+        false
+    };
     let trimmed_len = row_trimmed_len(row);
     let spans = cells_to_spans(&row[..trimmed_len]);
     scrollback.push_back(ScrollbackLine {
         spans,
         char_len: trimmed_len,
     });
+    evicted
 }
 
 fn row_trimmed_len(row: &[TermCell]) -> usize {
@@ -441,6 +473,8 @@ pub struct TerminalBuffer {
     pending_responses: Vec<Vec<u8>>,
     /// Monotonic revision bumped whenever terminal text content changes.
     revision: u64,
+    /// Cumulative number of scrollback lines evicted since creation or last `clear()`.
+    evicted_lines: u64,
 }
 
 impl Default for TerminalBuffer {
@@ -473,12 +507,41 @@ impl TerminalBuffer {
             utf8_pending: Vec::with_capacity(4),
             pending_responses: Vec::new(),
             revision: 0,
+            evicted_lines: 0,
         }
     }
 
     /// Monotonic revision number incremented on every content change.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Cumulative number of scrollback lines evicted since creation or last `clear()`.
+    pub fn evicted_lines(&self) -> u64 {
+        self.evicted_lines
+    }
+
+    fn record_scrollback_evictions(&mut self, evicted: usize) {
+        if evicted == 0 {
+            return;
+        }
+        self.evicted_lines = self.evicted_lines.saturating_add(evicted as u64);
+        if let Some(ref mut sel) = self.selection {
+            let (start, end) = sel.ordered();
+            if end.row < evicted {
+                self.selection = None;
+            } else {
+                sel.anchor.row = sel.anchor.row.saturating_sub(evicted);
+                sel.head.row = sel.head.row.saturating_sub(evicted);
+                if start.row < evicted {
+                    if sel.anchor <= sel.head {
+                        sel.anchor.col = 0;
+                    } else {
+                        sel.head.col = 0;
+                    }
+                }
+            }
+        }
     }
 
     /// Current viewport dimensions `(rows, cols)`.
@@ -508,8 +571,10 @@ impl TerminalBuffer {
         if (new_rows, new_cols) == (self.primary.rows, self.primary.cols) {
             return;
         }
-        self.primary
+        let evicted = self
+            .primary
             .resize(new_rows, new_cols, Some(&mut self.lines));
+        self.record_scrollback_evictions(evicted);
         self.alternate.resize(new_rows, new_cols, None);
         self.revision = self.revision.wrapping_add(1);
     }
@@ -535,6 +600,7 @@ impl TerminalBuffer {
         self.selection = None;
         self.utf8_pending.clear();
         self.pending_responses.clear();
+        self.evicted_lines = 0;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -736,9 +802,18 @@ impl TerminalBuffer {
         out
     }
 
-    /// Set the active selection range.
+    /// Set the active character-level selection range.
     pub fn set_selection(&mut self, anchor: TermPos, head: TermPos) {
-        self.selection = Some(TerminalSelection { anchor, head });
+        self.selection = Some(TerminalSelection {
+            anchor,
+            head,
+            granularity: SelectionGranularity::Char,
+        });
+    }
+
+    /// Return the current selection state, if any.
+    pub fn selection(&self) -> Option<TerminalSelection> {
+        self.selection
     }
 
     /// Clear any active text selection.
@@ -764,27 +839,47 @@ impl TerminalBuffer {
                     row: last_row,
                     col: last_col,
                 },
+                granularity: SelectionGranularity::Char,
             });
         }
     }
 
     /// Select an entire row by index.
     pub fn select_line(&mut self, row: usize) {
-        let clamped_row = row.min(self.line_count().saturating_sub(1));
-        let end_col = self.row_len(clamped_row);
+        self.set_line_selection(row, row);
+    }
+
+    /// Select a range of complete logical lines between `anchor_row` and `head_row` (inclusive).
+    pub fn set_line_selection(&mut self, anchor_row: usize, head_row: usize) {
+        let max_row = self.line_count().saturating_sub(1);
+        let a_row = anchor_row.min(max_row);
+        let h_row = head_row.min(max_row);
+        let (anchor, head) = if h_row >= a_row {
+            (
+                TermPos { row: a_row, col: 0 },
+                TermPos {
+                    row: h_row,
+                    col: self.row_len(h_row),
+                },
+            )
+        } else {
+            (
+                TermPos {
+                    row: a_row,
+                    col: self.row_len(a_row),
+                },
+                TermPos { row: h_row, col: 0 },
+            )
+        };
         self.selection = Some(TerminalSelection {
-            anchor: TermPos {
-                row: clamped_row,
-                col: 0,
-            },
-            head: TermPos {
-                row: clamped_row,
-                col: end_col,
-            },
+            anchor,
+            head,
+            granularity: SelectionGranularity::Line,
         });
     }
 
-    /// Select the contiguous non-whitespace word around `pos`.
+    /// Select the smart data cluster / word token around `pos`
+    /// (separating identifiers, numbers/floats/IPs, device paths, whitespace, and punctuation/JSON delimiters).
     pub fn select_word_at(&mut self, pos: TermPos) {
         let row = pos.row.min(self.line_count().saturating_sub(1));
         let chars = self.row_chars(row);
@@ -793,25 +888,95 @@ impl TerminalBuffer {
             return;
         }
         let col = pos.col.min(chars.len().saturating_sub(1));
-        if chars[col].is_whitespace() {
-            self.selection = Some(TerminalSelection {
-                anchor: TermPos { row, col },
-                head: TermPos { row, col: col + 1 },
-            });
-            return;
-        }
-        let mut start = col;
-        while start > 0 && !chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
-        let mut end = col + 1;
-        while end < chars.len() && !chars[end].is_whitespace() {
-            end += 1;
-        }
+        let (start, end) = word_range_in_chars(&chars, col);
         self.selection = Some(TerminalSelection {
             anchor: TermPos { row, col: start },
             head: TermPos { row, col: end },
+            granularity: SelectionGranularity::Word,
         });
+    }
+
+    /// Select whole word/data clusters between `anchor_pos` and `head_pos` (double-click & drag).
+    pub fn set_word_selection(&mut self, anchor_pos: TermPos, head_pos: TermPos) {
+        let max_row = self.line_count().saturating_sub(1);
+        let a_row = anchor_pos.row.min(max_row);
+        let h_row = head_pos.row.min(max_row);
+        let (a_start, a_end) = self.word_span_for_drag(a_row, anchor_pos.col);
+        let (h_start, h_end) = self.word_span_for_drag(h_row, head_pos.col);
+
+        let a_begin = TermPos {
+            row: a_row,
+            col: a_start,
+        };
+        let a_finish = TermPos {
+            row: a_row,
+            col: a_end,
+        };
+        let h_begin = TermPos {
+            row: h_row,
+            col: h_start,
+        };
+        let h_finish = TermPos {
+            row: h_row,
+            col: h_end,
+        };
+
+        let start = a_begin.min(h_begin);
+        let end = a_finish.max(h_finish);
+        let (anchor, head) = if h_begin < a_begin {
+            (end, start)
+        } else {
+            (start, end)
+        };
+        if anchor == head {
+            self.selection = None;
+        } else {
+            self.selection = Some(TerminalSelection {
+                anchor,
+                head,
+                granularity: SelectionGranularity::Word,
+            });
+        }
+    }
+
+    fn word_span_for_drag(&self, row: usize, col: usize) -> (usize, usize) {
+        let chars = self.row_chars(row);
+        if chars.is_empty() {
+            (0, 0)
+        } else if col >= chars.len() {
+            (chars.len(), chars.len())
+        } else {
+            word_range_in_chars(&chars, col)
+        }
+    }
+
+    /// Determine whether a rendered visual row slice should paint a trailing newline or full-row highlight.
+    pub fn slice_trailing_selection_fill(
+        &self,
+        slice: VisualRowSlice,
+        show_cursor: bool,
+    ) -> TrailingSelectionFill {
+        let Some(sel) = self.selection else {
+            return TrailingSelectionFill::None;
+        };
+        if sel.is_empty() {
+            return TrailingSelectionFill::None;
+        }
+        let (start, end) = sel.ordered();
+        let row = slice.logical_row;
+        if row < start.row || row > end.row {
+            return TrailingSelectionFill::None;
+        }
+        if sel.granularity == SelectionGranularity::Line {
+            return TrailingSelectionFill::FullRow;
+        }
+        let full_len = self.row_display_len(row, show_cursor);
+        let is_last_slice = slice.col_end >= full_len;
+        if row < end.row && is_last_slice {
+            TrailingSelectionFill::NewlineCell
+        } else {
+            TrailingSelectionFill::None
+        }
     }
 
     /// Extract the currently selected text, or `None` if nothing is selected.
@@ -985,31 +1150,15 @@ impl TerminalBuffer {
         };
 
         let trimmed_len = row_trimmed_len(&row_cells);
-        let sel_range = self.selection_cols_for_row(row, trimmed_len);
-
         let full_display_len = match cursor_col {
             Some(c) => trimmed_len.max(c + 1),
             None => trimmed_len,
         };
+        let sel_range = self.selection_cols_for_row(row, trimmed_len, full_display_len);
         let col_start = slice.col_start.min(full_display_len);
         let col_end = slice.col_end.min(full_display_len);
 
         if col_start >= col_end {
-            let bg = if !slice.is_continuation && sel_range.is_some() {
-                SELECTION_BG
-            } else {
-                egui::Color32::TRANSPARENT
-            };
-            job.append(
-                " ",
-                0.0,
-                egui::TextFormat {
-                    font_id: font_id.clone(),
-                    color: TERMINAL_FG,
-                    background: bg,
-                    ..Default::default()
-                },
-            );
             return job;
         }
 
@@ -1135,7 +1284,12 @@ impl TerminalBuffer {
         }
     }
 
-    fn selection_cols_for_row(&self, row: usize, line_len: usize) -> Option<(usize, usize)> {
+    fn selection_cols_for_row(
+        &self,
+        row: usize,
+        line_len: usize,
+        display_len: usize,
+    ) -> Option<(usize, usize)> {
         let sel = self.selection?;
         if sel.is_empty() {
             return None;
@@ -1143,6 +1297,9 @@ impl TerminalBuffer {
         let (start, end) = sel.ordered();
         if row < start.row || row > end.row {
             return None;
+        }
+        if sel.granularity == SelectionGranularity::Line {
+            return Some((0, display_len));
         }
         let from = if row == start.row {
             start.col.min(line_len)
@@ -1152,7 +1309,7 @@ impl TerminalBuffer {
         let to = if row == end.row {
             end.col.min(line_len)
         } else {
-            line_len
+            display_len
         };
         Some((from, to))
     }
@@ -1172,18 +1329,8 @@ impl TerminalBuffer {
             let screen = &mut self.primary;
             screen.pending_wrap = false;
             if screen.cursor_row == screen.scroll_bottom {
-                let prev_sb = self.lines.len();
-                screen.scroll_up_region(1, bg, Some(&mut self.lines));
-                if prev_sb >= MAX_TERMINAL_LINES {
-                    if let Some(ref mut sel) = self.selection {
-                        if sel.anchor.row == 0 && sel.head.row == 0 {
-                            self.selection = None;
-                        } else {
-                            sel.anchor.row = sel.anchor.row.saturating_sub(1);
-                            sel.head.row = sel.head.row.saturating_sub(1);
-                        }
-                    }
-                }
+                let evicted = screen.scroll_up_region(1, bg, Some(&mut self.lines));
+                self.record_scrollback_evictions(evicted);
             } else if screen.cursor_row + 1 < screen.rows {
                 screen.cursor_row += 1;
             }
@@ -1673,7 +1820,8 @@ impl TerminalBuffer {
                 if in_alt {
                     self.alternate.scroll_up_region(n, bg, None);
                 } else {
-                    self.primary.scroll_up_region(n, bg, Some(&mut self.lines));
+                    let evicted = self.primary.scroll_up_region(n, bg, Some(&mut self.lines));
+                    self.record_scrollback_evictions(evicted);
                 }
             }
             'T' => {
@@ -1985,6 +2133,103 @@ fn find_matches_in_row(
             i += 1;
         }
     }
+}
+
+fn is_word_core(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn is_single_char_delimiter(ch: char) -> bool {
+    matches!(
+        ch,
+        '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`'
+    )
+}
+
+fn is_data_cluster_char(chars: &[char], idx: usize) -> bool {
+    let ch = chars[idx];
+    if is_word_core(ch) {
+        return true;
+    }
+    let prev = idx.checked_sub(1).and_then(|i| chars.get(i).copied());
+    let next = chars.get(idx + 1).copied();
+    match ch {
+        // Decimal points, IPv4 octets, semantic versions, filenames (`25.4`, `192.168.1.42`, `v1.2.3`)
+        '.' => prev.is_some_and(is_word_core) && next.is_some_and(is_word_core),
+        // Hyphenated tokens (`esp32-s3`, `UTF-8`) and negative numbers (`-25.4`)
+        '-' => {
+            (prev.is_some_and(is_word_core) && next.is_some_and(is_word_core))
+                || (!prev.is_some_and(is_word_core) && next.is_some_and(|c| c.is_ascii_digit()))
+        }
+        // Device and file paths (`/dev/ttyUSB0`, `/tmp/vport.sock`)
+        '/' => {
+            next.is_some_and(is_word_core)
+                && match prev {
+                    None => true,
+                    Some(p) => {
+                        is_word_core(p)
+                            || p.is_whitespace()
+                            || matches!(
+                                p,
+                                '=' | ':' | '"' | '\'' | '`' | '(' | '[' | '{' | '<' | ',' | ';'
+                            )
+                    }
+                }
+        }
+        _ => false,
+    }
+}
+
+/// Compute `[start..end)` character indices of the smart data token/cluster around `col`.
+pub fn word_range_in_chars(chars: &[char], col: usize) -> (usize, usize) {
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let col = col.min(chars.len() - 1);
+    let ch = chars[col];
+
+    if ch.is_whitespace() {
+        let mut start = col;
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        let mut end = col + 1;
+        while end < chars.len() && chars[end].is_whitespace() {
+            end += 1;
+        }
+        return (start, end);
+    }
+
+    if is_single_char_delimiter(ch) {
+        return (col, col + 1);
+    }
+
+    if is_data_cluster_char(chars, col) {
+        let mut start = col;
+        while start > 0 && is_data_cluster_char(chars, start - 1) {
+            start -= 1;
+        }
+        let mut end = col + 1;
+        while end < chars.len() && is_data_cluster_char(chars, end) {
+            end += 1;
+        }
+        return (start, end);
+    }
+
+    // Contiguous operator / separator punctuation run (e.g. `==`, `->`, `::`)
+    let is_other_punct = |idx: usize| {
+        let c = chars[idx];
+        !c.is_whitespace() && !is_single_char_delimiter(c) && !is_data_cluster_char(chars, idx)
+    };
+    let mut start = col;
+    while start > 0 && is_other_punct(start - 1) {
+        start -= 1;
+    }
+    let mut end = col + 1;
+    while end < chars.len() && is_other_punct(end) {
+        end += 1;
+    }
+    (start, end)
 }
 
 fn cells_to_spans(cells: &[TermCell]) -> Vec<TerminalSpan> {
@@ -2811,5 +3056,115 @@ mod tests {
         term.clear();
         assert!(term.revision() > rev1);
         assert!(term.find_matches("error", false).is_empty());
+    }
+
+    #[test]
+    fn smart_word_and_line_selection_handles_json_paths_numbers_and_drag_spans() {
+        let mut term = TerminalBuffer::new();
+        let json_line = r#"{"device":"esp32-s3","ip":"192.168.1.42","temp":-25.4,"ok":true}"#;
+        let log_line = "[12:34:56.789] [INFO] sensor_temp=25.4C, port=/dev/ttyUSB0; id=0x1A2B.";
+        let vn_line = "Tiếng   Việt: dữ_liệu_01";
+        term.push_bytes(format!("{json_line}\r\n{log_line}\r\n\r\n{vn_line}").as_bytes());
+
+        let col_of = |line: &str, needle: &str| -> usize {
+            let byte_idx = line.find(needle).expect("needle exists");
+            line[..byte_idx].chars().count()
+        };
+
+        // JSON clusters exclude quotes, colons, commas, and braces
+        term.select_word_at(TermPos {
+            row: 0,
+            col: col_of(json_line, "esp32-s3") + 3,
+        });
+        assert_eq!(term.selected_text().as_deref(), Some("esp32-s3"));
+
+        // Clicking directly on '.' inside IPv4 selects the full IPv4 token
+        term.select_word_at(TermPos {
+            row: 0,
+            col: col_of(json_line, "192.168.1.42") + 3,
+        });
+        assert_eq!(term.selected_text().as_deref(), Some("192.168.1.42"));
+
+        // Negative float selects `-25.4` cleanly
+        term.select_word_at(TermPos {
+            row: 0,
+            col: col_of(json_line, "-25.4"),
+        });
+        assert_eq!(term.selected_text().as_deref(), Some("-25.4"));
+
+        // Bracketed tag, key=value, device path, and trailing period exclusion
+        term.select_word_at(TermPos {
+            row: 1,
+            col: col_of(log_line, "INFO") + 1,
+        });
+        assert_eq!(term.selected_text().as_deref(), Some("INFO"));
+
+        term.select_word_at(TermPos {
+            row: 1,
+            col: col_of(log_line, "sensor_temp") + 4,
+        });
+        assert_eq!(term.selected_text().as_deref(), Some("sensor_temp"));
+
+        term.select_word_at(TermPos {
+            row: 1,
+            col: col_of(log_line, "25.4C") + 4,
+        });
+        assert_eq!(term.selected_text().as_deref(), Some("25.4C"));
+
+        term.select_word_at(TermPos {
+            row: 1,
+            col: col_of(log_line, "/dev/ttyUSB0") + 5,
+        });
+        assert_eq!(term.selected_text().as_deref(), Some("/dev/ttyUSB0"));
+
+        term.select_word_at(TermPos {
+            row: 1,
+            col: col_of(log_line, "0x1A2B") + 2,
+        });
+        assert_eq!(term.selected_text().as_deref(), Some("0x1A2B"));
+
+        // Contiguous whitespace run and Vietnamese identifiers
+        term.select_word_at(TermPos { row: 3, col: 6 });
+        assert_eq!(term.selected_text().as_deref(), Some("   "));
+        term.select_word_at(TermPos { row: 3, col: 10 });
+        assert_eq!(term.selected_text().as_deref(), Some("Việt"));
+        term.select_word_at(TermPos { row: 3, col: 16 });
+        assert_eq!(term.selected_text().as_deref(), Some("dữ_liệu_01"));
+
+        // Double-click & drag forward and backward always preserves anchor word
+        let anchor_ip = TermPos {
+            row: 0,
+            col: col_of(json_line, "192.168.1.42") + 2,
+        };
+        let head_dev = TermPos {
+            row: 0,
+            col: col_of(json_line, "esp32-s3") + 1,
+        };
+        term.set_word_selection(anchor_ip, head_dev);
+        assert_eq!(
+            term.selected_text().as_deref(),
+            Some(r#"esp32-s3","ip":"192.168.1.42"#)
+        );
+
+        // Triple-click on empty row 2 still marks line selection visually (`FullRow`)
+        term.select_line(2);
+        assert!(term.has_selection());
+        let empty_slice = VisualRowSlice {
+            logical_row: 2,
+            col_start: 0,
+            col_end: 0,
+            is_continuation: false,
+        };
+        assert_eq!(
+            term.slice_trailing_selection_fill(empty_slice, false),
+            TrailingSelectionFill::FullRow
+        );
+
+        // Triple-click & drag reversed (`row 3` up to `row 1`) selects complete lines 1..=3
+        term.set_line_selection(3, 1);
+        assert_eq!(
+            term.selected_text().as_deref(),
+            Some(format!("{log_line}\n\n{vn_line}").as_str())
+        );
     }
 }
