@@ -1,0 +1,35 @@
+services:
+  github-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        RUNNER_VERSION: ${RUNNER_VERSION:-2.339.1}
+    image: serialbroker-gh-runner:latest
+    container_name: serialbroker-gh-runner
+    init: true
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      GITHUB_OWNER: ${GITHUB_OWNER:-maonb}
+      GITHUB_REPO: ${GITHUB_REPO:-SerialBroker}
+      RUNNER_NAME: ${RUNNER_NAME:-serialbroker-linux-x64}
+      RUNNER_LABELS: ${RUNNER_LABELS:-serialbroker,docker,ubuntu-24.04}
+      FORCE_RECONFIGURE: ${FORCE_RECONFIGURE:-false}
+      DEREGISTER_ON_STOP: ${DEREGISTER_ON_STOP:-false}
+    volumes:
+      - serialbroker-runner-state:/home/runner/runner-state
+      - serialbroker-runner-work:/home/runner/actions-runner/_work
+      - serialbroker-cargo-registry:/home/runner/.cargo/registry
+      - serialbroker-cargo-git:/home/runner/.cargo/git
+    # Optional: expose physical USB-to-UART hardware for hardware-in-the-loop tests
+    # devices:
+    #   - /dev/ttyUSB0:/dev/ttyUSB0
+
+volumes:
+  serialbroker-runner-state:
+  serialbroker-runner-work:
+  serialbroker-cargo-registry:
+  serialbroker-cargo-git:

@@ -5,17 +5,29 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check-and-test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Test (${{ matrix.label }})
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && matrix.fork_runner || fromJSON(matrix.runner) }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        include:
+          - label: linux-x64
+            runner: '["self-hosted", "linux", "x64"]'
+            fork_runner: ubuntu-24.04
+          - label: macos-latest
+            runner: '"macos-latest"'
+            fork_runner: macos-latest
+          - label: windows-latest
+            runner: '"windows-latest"'
+            fork_runner: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -46,7 +58,7 @@ jobs:
 
   debian-package-check:
     name: Debian Package & Lintian Check (amd64)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted", "linux", "x64"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -66,7 +78,9 @@ jobs:
         run: desktop-file-validate packaging/linux/serialbroker.desktop
 
       - name: Build .deb package
-        run: ./packaging/linux/build-deb.sh
+        run: |
+          rm -rf dist
+          ./packaging/linux/build-deb.sh
 
       - name: Run lintian on .deb
         run: |
@@ -76,8 +90,9 @@ jobs:
 
       - name: Smoke-test install, execute, and purge .deb
         run: |
+          trap 'sudo apt-get purge -y serialbroker >/dev/null 2>&1 || true' EXIT
           DEB_FILE="$(ls dist/serialbroker_*_amd64.deb | head -n1)"
-          sudo apt-get install -y "./$DEB_FILE"
+          sudo apt-get install -y --reinstall "./$DEB_FILE"
           serialbroker --version
           serialbroker-tui --version
           serialbroker-gui --version
@@ -86,5 +101,6 @@ jobs:
           test -f /usr/lib/udev/rules.d/70-serialbroker.rules
           test -f /usr/share/man/man1/serialbroker.1.gz
           sudo apt-get purge -y serialbroker
+          trap - EXIT
           test ! -f /usr/bin/serialbroker
           test ! -f /usr/lib/udev/rules.d/70-serialbroker.rules

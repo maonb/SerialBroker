@@ -4,6 +4,17 @@ All notable changes to SerialBroker are documented in this file following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] - 2026-12-27
+
+### Added
+- **In-terminal search (`Ctrl+F`)** in `broker-gui` with live match highlighting, next/previous match navigation, command palette integration, and status bar indicators.
+- **Rich mouse text selection** in `broker-gui` terminal view supporting cursor drag selection, double-click word selection, and triple-click line selection.
+- **Dockerized self-hosted GitHub Actions runner** (`.github/runner/`) for Linux `x86_64` CI, `.deb` packaging, static `musl` builds, and APT repository publishing.
+
+### Changed
+- Refactored `broker-gui` terminal and `terminal_view` modules for improved readability and maintainability.
+- Updated `.github/workflows/ci.yml` and `.github/workflows/release-apt.yml` to run Linux `x64` jobs on the self-hosted runner with fork PR fallback and isolated GPG signing keyrings.
+
 ## [0.1.7] - 2026-12-25
 
 ### Added

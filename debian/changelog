@@ -1,3 +1,13 @@
+serialbroker (0.1.8-1) unstable; urgency=medium
+
+  * Add in-terminal search (Ctrl+F) with live match highlighting in GUI.
+  * Add cursor drag, double-click word, and triple-click line selection in
+    GUI terminal view and refactor terminal rendering structure.
+  * Add Dockerized self-hosted GitHub Actions runner configuration and update
+    CI and APT release workflows for self-hosted Linux x64 execution.
+
+ -- MaoNB <nguyenbamao1999@gmail.com>  Sun, 27 Dec 2026 23:25:00 +0700
+
 serialbroker (0.1.7-1) unstable; urgency=medium
 
   * Add RFC 2217 virtual port transport support in broker-core and GUI.
