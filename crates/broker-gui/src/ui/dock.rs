@@ -243,33 +243,59 @@ fn render_packet_log_tab(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
         ui.label("Filter:");
         ui.text_edit_singleline(&mut app.filter_text);
         if ui.button("Clear").clicked() {
-            app.session.logs.clear();
+            app.session.clear_logs();
         }
     });
 
     ui.separator();
 
     let wrap = app.config.ui.packet_log_wrap;
+    let logs_len = app.filtered_logs_cached().len();
     let scroll = if wrap {
         egui::ScrollArea::vertical()
     } else {
         egui::ScrollArea::both()
     };
-    scroll
-        .id_salt("packet_log_scroll")
-        .auto_shrink([false, false])
-        .stick_to_bottom(true)
-        .show(ui, |ui| {
-            ui.style_mut().interaction.selectable_labels = true;
-            let logs = app.filtered_logs();
-            for log in logs {
-                if wrap {
-                    ui.add(egui::Label::new(&log).wrap());
-                } else {
-                    ui.add(egui::Label::new(&log).wrap_mode(egui::TextWrapMode::Extend));
+    if wrap {
+        scroll
+            .id_salt("packet_log_scroll")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.style_mut().interaction.selectable_labels = true;
+                let logs = app.filtered_logs_cached();
+                // Cap directly laid-out wrapped labels to the latest 250 entries so
+                // full 1000-entry wrapped layout never stalls 60 FPS rendering.
+                let start = logs.len().saturating_sub(250);
+                if start > 0 {
+                    ui.weak(format!(
+                        "Showing latest 250 of {} matching packets (turn off Wrap for virtualized full scroll)",
+                        logs.len()
+                    ));
                 }
-            }
-        });
+                for log in &logs[start..] {
+                    ui.add(egui::Label::new(log).wrap());
+                }
+            });
+    } else {
+        let row_h = ui.text_style_height(&egui::TextStyle::Body).max(16.0);
+        scroll
+            .id_salt("packet_log_scroll")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show_rows(ui, row_h, logs_len.max(1), |ui, row_range| {
+                ui.style_mut().interaction.selectable_labels = true;
+                let logs = app.filtered_logs_cached();
+                if logs.is_empty() {
+                    return;
+                }
+                for idx in row_range {
+                    if let Some(log) = logs.get(idx) {
+                        ui.add(egui::Label::new(log).wrap_mode(egui::TextWrapMode::Extend));
+                    }
+                }
+            });
+    }
 }
 
 fn render_events_tab(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {

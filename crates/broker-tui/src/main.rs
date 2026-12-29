@@ -2,11 +2,13 @@
 
 use std::collections::VecDeque;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use broker_core::{
-    BrokerCommand, BrokerEngine, BrokerError, BrokerEvent, BrokerStats, ConnectionState,
-    FramingMode, MockSerialConfig, MockSerialDriver, PortConfig, ReconnectPolicy, SessionGuard,
+    BrokerEngine, BrokerError, BrokerEvent, BrokerStats, ConnectionState, FramingMode,
+    MockSerialConfig, MockSerialDriver, PortConfig, ReconnectPolicy, SessionGuard,
     TokioSerialTransport, CONTRACT_VERSION,
 };
 
@@ -48,6 +50,7 @@ struct Cli {
 // ---------------------------------------------------------------------------
 
 pub const MAX_LOG_LINES: usize = 500;
+const MAX_TUI_EVENTS_PER_TICK: usize = 256;
 
 // ---------------------------------------------------------------------------
 // TuiState
@@ -372,7 +375,13 @@ async fn run_tui(cli: Cli) -> Result<(), BrokerError> {
 
     // Spawn broker engine before taking over the terminal so errors print cleanly.
     let (handle, join_handle, _mock_handle) = if cli.mock {
-        let (driver, mock_handle) = MockSerialDriver::pair(MockSerialConfig::default())?;
+        let mock_cfg = MockSerialConfig {
+            port_name: cli.port.clone(),
+            baud_rate: cli.baud,
+            loopback: true,
+            ..MockSerialConfig::default()
+        };
+        let (driver, mock_handle) = MockSerialDriver::pair(mock_cfg)?;
         let (h, jh) = BrokerEngine::spawn(port_config.clone(), driver, ReconnectPolicy::default())?;
         (h, jh, Some(mock_handle))
     } else {
@@ -393,48 +402,88 @@ async fn run_tui(cli: Cli) -> Result<(), BrokerError> {
 
     let mut state = TuiState::new(cli.port.clone(), cli.baud, FramingMode::Raw);
 
-    let mut prev_rx: u64 = 0;
-    let mut prev_tx: u64 = 0;
-    let mut last_tick = Instant::now();
-    let tick_rate = std::time::Duration::from_millis(250);
-
-    loop {
-        let _ = terminal.draw(|f| draw_ui(f, &state));
-
-        if crossterm::event::poll(std::time::Duration::from_millis(50)).unwrap_or(false) {
-            if let Ok(crossterm::event::Event::Key(key)) = crossterm::event::read() {
-                if key.code == crossterm::event::KeyCode::Char('q')
-                    || key.code == crossterm::event::KeyCode::Esc
-                {
-                    break;
+    // Dedicated OS thread for blocking crossterm event polling so we never block Tokio workers.
+    let input_stop = Arc::new(AtomicBool::new(false));
+    let input_stop_thread = Arc::clone(&input_stop);
+    let (key_tx, mut key_rx) = tokio::sync::mpsc::channel::<crossterm::event::KeyEvent>(32);
+    let input_thread = std::thread::spawn(move || {
+        while !input_stop_thread.load(Ordering::Relaxed) {
+            if crossterm::event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                if let Ok(crossterm::event::Event::Key(key)) = crossterm::event::read() {
+                    if key_tx.blocking_send(key).is_err() {
+                        break;
+                    }
                 }
             }
         }
+    });
 
-        if tokio::time::timeout(std::time::Duration::from_millis(0), tokio::signal::ctrl_c())
-            .await
-            .is_ok()
-        {
-            break;
+    let mut prev_rx: u64 = 0;
+    let mut prev_tx: u64 = 0;
+    let mut last_rate_sample = Instant::now();
+    let rate_interval = Duration::from_millis(250);
+    let mut render_interval = tokio::time::interval(Duration::from_millis(50));
+    render_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut should_quit = false;
+    while !should_quit {
+        // Drain bounded number of broker events per tick to guarantee UI responsiveness at 3+ Mbps.
+        for _ in 0..MAX_TUI_EVENTS_PER_TICK {
+            match subscriber.try_recv() {
+                Some(event) => state.apply_event(&event),
+                None => break,
+            }
         }
 
-        while let Ok(Some(event)) =
-            tokio::time::timeout(std::time::Duration::from_millis(0), subscriber.recv()).await
-        {
-            state.apply_event(&event);
-        }
-
-        if last_tick.elapsed() >= tick_rate {
-            let _ = handle.send_command(BrokerCommand::QueryStatus).await;
-            state.update_rates(prev_rx, prev_tx, tick_rate.as_secs_f64());
+        // Lock-free stats snapshot & accurate elapsed-time rate calculation.
+        state.stats = handle.stats_snapshot();
+        let elapsed = last_rate_sample.elapsed();
+        if elapsed >= rate_interval {
+            state.update_rates(prev_rx, prev_tx, elapsed.as_secs_f64());
             prev_rx = state.stats.rx_bytes;
             prev_tx = state.stats.tx_bytes;
-            last_tick = Instant::now();
+            last_rate_sample = Instant::now();
+        }
+
+        let _ = terminal.draw(|f| draw_ui(f, &state));
+
+        tokio::select! {
+            _ = render_interval.tick() => {}
+            maybe_key = key_rx.recv() => {
+                match maybe_key {
+                    Some(key) => {
+                        let is_ctrl_c = key.code == crossterm::event::KeyCode::Char('c')
+                            && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL);
+                        if key.code == crossterm::event::KeyCode::Char('q')
+                            || key.code == crossterm::event::KeyCode::Esc
+                            || is_ctrl_c
+                        {
+                            should_quit = true;
+                        }
+                    }
+                    None => {
+                        should_quit = true;
+                    }
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                should_quit = true;
+            }
         }
     }
 
-    let _ = handle.shutdown().await;
-    let _ = join_handle.await;
+    input_stop.store(true, Ordering::Relaxed);
+    drop(key_rx);
+    let _ = input_thread.join();
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle.shutdown()).await;
+    let abort_handle = join_handle.abort_handle();
+    if tokio::time::timeout(Duration::from_secs(2), join_handle)
+        .await
+        .is_err()
+    {
+        abort_handle.abort();
+    }
     Ok(())
 }
 

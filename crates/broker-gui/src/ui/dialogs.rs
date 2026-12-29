@@ -10,12 +10,12 @@ use crate::config::{
     MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE,
 };
 use broker_core::platform::privilege::{
-    current_username, manual_command_preview, run_privileged, Escalator, PrivilegeOutcome,
-    PrivilegedAction, SecretPassword,
+    current_username, manual_command_preview, PrivilegedAction,
 };
 use broker_core::{VirtualPortKind, CONTRACT_VERSION};
 use eframe::egui;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// Render whichever modal dialog is currently active.
 pub fn render_dialogs(ctx: &egui::Context, app: &mut SerialBrokerApp) {
@@ -35,6 +35,9 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut SerialBrokerApp) {
             unix_path,
             token_input,
             editing_index,
+            conflict_msg,
+            last_conflict_key,
+            last_conflict_at,
         } => render_vport_editor(
             ctx,
             app,
@@ -45,16 +48,28 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut SerialBrokerApp) {
             unix_path,
             token_input,
             *editing_index,
+            conflict_msg,
+            last_conflict_key,
+            last_conflict_at,
         ),
         ActiveDialog::PrivilegePrompt {
             device,
             mode,
             password,
             use_pkexec,
+            in_progress,
             error,
             attempts,
         } => render_privilege_dialog(
-            ctx, app, device, mode, password, use_pkexec, error, attempts,
+            ctx,
+            app,
+            device,
+            mode,
+            password,
+            use_pkexec,
+            in_progress,
+            error,
+            attempts,
         ),
         ActiveDialog::Settings => render_settings_dialog(ctx, app),
         ActiveDialog::CommandPalette { query } => render_command_palette(ctx, app, query),
@@ -327,6 +342,9 @@ fn render_vport_editor(
     unix_path: &mut String,
     token_input: &mut String,
     editing_index: Option<usize>,
+    conflict_msg: &mut Option<String>,
+    last_conflict_key: &mut Option<(VportTransportKind, String, u16)>,
+    last_conflict_at: &mut Instant,
 ) -> bool {
     let mut open = true;
     let mut save = false;
@@ -401,34 +419,42 @@ fn render_vport_editor(
                 }
                 ui.end_row();
 
-                // Live conflict warning for TCP / RFC2217 / PTY
-                let conflict_msg: Option<String> = match transport {
-                    VportTransportKind::Tcp | VportTransportKind::Rfc2217 => {
-                        let own_active = app.session.is_vport_active(&draft.id);
-                        if !own_active
-                            && std::net::TcpListener::bind(("127.0.0.1", *tcp_port)).is_err()
-                        {
-                            Some(format!(
-                                "TCP port {tcp_port} is already in use — click 'Pick Free'"
-                            ))
-                        } else {
-                            None
+                // Cached conflict check: probe TCP/PTY at most once per second or when inputs change
+                // (never bind a TCP socket 60 times/sec on the UI thread).
+                let current_key = (*transport, pty_symlink.trim().to_string(), *tcp_port);
+                if last_conflict_key.as_ref() != Some(&current_key)
+                    || last_conflict_at.elapsed() >= Duration::from_secs(1)
+                {
+                    *conflict_msg = match transport {
+                        VportTransportKind::Tcp | VportTransportKind::Rfc2217 => {
+                            let own_active = app.session.is_vport_active(&draft.id);
+                            if !own_active
+                                && std::net::TcpListener::bind(("127.0.0.1", *tcp_port)).is_err()
+                            {
+                                Some(format!(
+                                    "TCP port {tcp_port} is already in use — click 'Pick Free'"
+                                ))
+                            } else {
+                                None
+                            }
                         }
-                    }
-                    VportTransportKind::Pty => {
-                        let p = pty_symlink.trim();
-                        if !p.is_empty()
-                            && std::path::Path::new(p).exists()
-                            && !app.session.is_vport_active(&draft.id)
-                        {
-                            Some(format!("PTY '{p}' is already in use — click 'Pick Free'"))
-                        } else {
-                            None
+                        VportTransportKind::Pty => {
+                            let p = pty_symlink.trim();
+                            if !p.is_empty()
+                                && std::path::Path::new(p).exists()
+                                && !app.session.is_vport_active(&draft.id)
+                            {
+                                Some(format!("PTY '{p}' is already in use — click 'Pick Free'"))
+                            } else {
+                                None
+                            }
                         }
-                    }
-                    VportTransportKind::UnixSocket => None,
-                };
-                if let Some(msg) = conflict_msg {
+                        VportTransportKind::UnixSocket => None,
+                    };
+                    *last_conflict_key = Some(current_key);
+                    *last_conflict_at = Instant::now();
+                }
+                if let Some(ref msg) = conflict_msg {
                     ui.label("");
                     ui.colored_label(egui::Color32::from_rgb(248, 81, 73), msg);
                     ui.end_row();
@@ -507,6 +533,7 @@ fn render_privilege_dialog(
     mode: &mut PrivilegeMode,
     password: &mut String,
     use_pkexec: &mut bool,
+    in_progress: &mut bool,
     error: &mut Option<String>,
     attempts: &mut u8,
 ) -> bool {
@@ -535,40 +562,50 @@ fn render_privilege_dialog(
             ));
             ui.add_space(6.0);
 
-            ui.radio_value(
-                mode,
-                PrivilegeMode::TempAcl,
-                "Grant temporary R/W ACL for this port (recommended, instant)",
-            );
-            ui.radio_value(
-                mode,
-                PrivilegeMode::PermanentDialout,
-                "Permanent: add user to 'dialout' group (+ temporary ACL now)",
-            );
-
-            ui.add_space(4.0);
-            ui.small(format!("Command: {preview}"));
-            ui.add_space(6.0);
-
-            ui.checkbox(
-                use_pkexec,
-                "Use system Polkit dialog (pkexec) instead of password",
-            );
-            if !*use_pkexec {
-                ui.horizontal(|ui| {
-                    ui.label("Sudo password:");
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(password)
-                            .password(true)
-                            .desired_width(220.0),
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        submit = true;
-                    }
-                });
-                ui.small(
-                    "Password is piped only to sudo stdin and cleared immediately. Never saved.",
+            ui.add_enabled_ui(!*in_progress, |ui| {
+                ui.radio_value(
+                    mode,
+                    PrivilegeMode::TempAcl,
+                    "Grant temporary R/W ACL for this port (recommended, instant)",
                 );
+                ui.radio_value(
+                    mode,
+                    PrivilegeMode::PermanentDialout,
+                    "Permanent: add user to 'dialout' group (+ temporary ACL now)",
+                );
+
+                ui.add_space(4.0);
+                ui.small(format!("Command: {preview}"));
+                ui.add_space(6.0);
+
+                ui.checkbox(
+                    use_pkexec,
+                    "Use system Polkit dialog (pkexec) instead of password",
+                );
+                if !*use_pkexec {
+                    ui.horizontal(|ui| {
+                        ui.label("Sudo password:");
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(password)
+                                .password(true)
+                                .desired_width(220.0),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
+                    });
+                    ui.small(
+                        "Password is piped only to sudo stdin and cleared immediately. Never saved.",
+                    );
+                }
+            });
+
+            if *in_progress {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Authenticating in background...");
+                });
             }
 
             if let Some(ref err_msg) = error {
@@ -578,7 +615,10 @@ fn render_privilege_dialog(
 
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
+                if ui
+                    .add_enabled(!*in_progress, egui::Button::new("Cancel"))
+                    .clicked()
+                {
                     password.clear();
                     open = false;
                 }
@@ -586,7 +626,7 @@ fn render_privilege_dialog(
                     ctx.copy_text(preview.clone());
                     app.toasts.info("Copied sudo command to clipboard");
                 }
-                let can_submit = *use_pkexec || !password.is_empty();
+                let can_submit = !*in_progress && (*use_pkexec || !password.is_empty());
                 if ui
                     .add_enabled(
                         can_submit && *attempts < 3,
@@ -599,61 +639,16 @@ fn render_privilege_dialog(
             });
         });
 
-    if submit && *attempts < 3 {
-        let pw_owned = std::mem::take(password);
-        let escalator = if *use_pkexec {
-            Escalator::Pkexec
+    if submit && !*in_progress && *attempts < 3 {
+        let pw_opt = if *use_pkexec {
+            password.clear();
+            None
         } else {
-            Escalator::SudoStdin(SecretPassword::new(pw_owned.clone()))
+            Some(std::mem::take(password))
         };
-
-        let outcome = run_privileged(&primary_action, &user, escalator);
-        match outcome {
-            Ok(PrivilegeOutcome::Success { .. }) => {
-                // If PermanentDialout was chosen, also grant temporary ACL so it works immediately
-                if matches!(mode, PrivilegeMode::PermanentDialout) {
-                    let acl = PrivilegedAction::GrantTempAcl {
-                        device: PathBuf::from(device.trim()),
-                    };
-                    let esc2 = if *use_pkexec {
-                        Escalator::Pkexec
-                    } else {
-                        Escalator::SudoStdin(SecretPassword::new(pw_owned))
-                    };
-                    let _ = run_privileged(&acl, &user, esc2);
-                }
-                app.toasts
-                    .success(format!("Permissions granted for {device}"));
-                open = false;
-                if let Err(e) = app.connect() {
-                    app.toasts.error(format!("Reconnect failed: {e}"));
-                }
-            }
-            Ok(PrivilegeOutcome::WrongPassword) => {
-                *attempts += 1;
-                *error = Some(format!(
-                    "Incorrect sudo password (attempt {}/3).",
-                    *attempts
-                ));
-            }
-            Ok(PrivilegeOutcome::NotInSudoers) => {
-                *error = Some("User is not in sudoers. Use 'Copy Command' as root.".to_string());
-            }
-            Ok(PrivilegeOutcome::ToolMissing(tool)) => {
-                *error = Some(format!(
-                    "Required tool missing: {tool} (install `acl` package for setfacl)."
-                ));
-            }
-            Ok(PrivilegeOutcome::Cancelled) => {
-                *error = Some("Authentication cancelled.".to_string());
-            }
-            Ok(PrivilegeOutcome::Failed(msg)) => {
-                *error = Some(format!("Command failed: {msg}"));
-            }
-            Err(e) => {
-                *error = Some(format!("Validation error: {e}"));
-            }
-        }
+        *in_progress = true;
+        *error = None;
+        app.spawn_privilege_task(device.clone(), *mode, pw_opt, *use_pkexec);
     }
 
     open

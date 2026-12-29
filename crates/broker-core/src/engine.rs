@@ -16,6 +16,10 @@ use crate::protocol::{
 };
 use crate::transport::SerialTransport;
 
+/// Maximum time to wait for a single serial write before reporting a timeout error
+/// (protects the engine loop from wedged drivers or deasserted hardware CTS).
+const TRANSPORT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 // ── ReconnectPolicy ────────────────────────────────────────────────────────────
 
 /// Exponential backoff reconnect policy.
@@ -251,8 +255,13 @@ impl BrokerEngine {
                                 Some(cmd) => {
                                     match cmd {
                                         BrokerCommand::Write { client_id, payload } => {
-                                            match transport.write_all(&payload).await {
-                                                Ok(bytes_written) => {
+                                            match tokio::time::timeout(
+                                                TRANSPORT_WRITE_TIMEOUT,
+                                                transport.write_all(&payload),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(bytes_written)) => {
                                                     stats.tx_bytes.fetch_add(bytes_written as u64, Ordering::Relaxed);
                                                     let timestamp_us = SystemTime::now()
                                                         .duration_since(UNIX_EPOCH)
@@ -268,10 +277,17 @@ impl BrokerEngine {
                                                         payload: payload.slice(..bytes_written),
                                                     });
                                                 }
+                                                Ok(Err(err)) => {
+                                                    let _ = event_tx.send(BrokerEvent::Error {
+                                                        code: err.code(),
+                                                        message: err.to_string(),
+                                                    });
+                                                }
                                                 Err(_) => {
+                                                    warn!(port = %config.port_name, client_id, "serial write timed out");
                                                     let _ = event_tx.send(BrokerEvent::Error {
                                                         code: ErrorCode::Io,
-                                                        message: "write failed".to_string(),
+                                                        message: "serial write timed out".to_string(),
                                                     });
                                                 }
                                             }
@@ -490,62 +506,104 @@ impl BrokerEngine {
                                         }
 
                                         let backoff = reconnect_policy.backoff_for_attempt(attempt);
+                                        let backoff_sleep = tokio::time::sleep(backoff);
+                                        tokio::pin!(backoff_sleep);
+                                        let mut abort_reconnect = false;
 
-                                        // Wait for backoff or command (shutdown/disconnect interrupts).
-                                        tokio::select! {
-                                            biased;
-                                            cmd = cmd_rx.recv() => {
-                                                match cmd {
-                                                    Some(BrokerCommand::Shutdown) | None => {
-                                                        let _ = transport.close().await;
-                                                        let _ = event_tx.send(BrokerEvent::StateChanged(ConnectionState::Disconnected));
-                                                        return Ok(());
-                                                    }
-                                                    Some(BrokerCommand::Disconnect) => {
-                                                        let _ = transport.close().await;
-                                                        current_state = ConnectionState::Disconnected;
-                                                        let _ = event_tx.send(BrokerEvent::StateChanged(ConnectionState::Disconnected));
-                                                        break;
-                                                    }
-                                                    Some(BrokerCommand::QueryStatus) => {
-                                                        let snap = stats.snapshot(event_tx.receiver_count());
-                                                        let _ = event_tx.send(BrokerEvent::StatusSnapshot {
-                                                            state: current_state,
-                                                            stats: snap,
-                                                        });
-                                                    }
-                                                    Some(BrokerCommand::SetBaudRate {
-                                                        client_id,
-                                                        request_id,
-                                                        ..
-                                                    })
-                                                    | Some(BrokerCommand::SetControlLines {
-                                                        client_id,
-                                                        request_id,
-                                                        ..
-                                                    })
-                                                    | Some(BrokerCommand::Purge {
-                                                        client_id,
-                                                        request_id,
-                                                        ..
-                                                    }) => {
-                                                        let _ = event_tx.send(BrokerEvent::ControlAck {
+                                        // Wait for backoff or command without resetting the timer on QueryStatus.
+                                        loop {
+                                            tokio::select! {
+                                                biased;
+                                                cmd = cmd_rx.recv() => {
+                                                    match cmd {
+                                                        Some(BrokerCommand::Shutdown) | None => {
+                                                            let _ = transport.close().await;
+                                                            let _ = event_tx.send(BrokerEvent::StateChanged(ConnectionState::Disconnected));
+                                                            return Ok(());
+                                                        }
+                                                        Some(BrokerCommand::Disconnect) => {
+                                                            let _ = transport.close().await;
+                                                            current_state = ConnectionState::Disconnected;
+                                                            let _ = event_tx.send(BrokerEvent::StateChanged(ConnectionState::Disconnected));
+                                                            abort_reconnect = true;
+                                                            break;
+                                                        }
+                                                        Some(BrokerCommand::QueryStatus) => {
+                                                            let snap = stats.snapshot(event_tx.receiver_count());
+                                                            let _ = event_tx.send(BrokerEvent::StatusSnapshot {
+                                                                state: current_state,
+                                                                stats: snap,
+                                                            });
+                                                        }
+                                                        Some(BrokerCommand::SetFraming(mode)) => {
+                                                            if let Err(e) = decoder.set_mode(mode) {
+                                                                let _ = event_tx.send(BrokerEvent::Error {
+                                                                    code: e.code(),
+                                                                    message: e.to_string(),
+                                                                });
+                                                            }
+                                                        }
+                                                        Some(BrokerCommand::AddVirtualPort(spec)) => {
+                                                            if spec.id.trim().is_empty() {
+                                                                let _ = event_tx.send(BrokerEvent::Error {
+                                                                    code: ErrorCode::InvalidConfig,
+                                                                    message: "virtual port id cannot be empty".to_string(),
+                                                                });
+                                                            } else if active_virtual_ports.contains_key(&spec.id) {
+                                                                let _ = event_tx.send(BrokerEvent::Error {
+                                                                    code: ErrorCode::InvalidConfig,
+                                                                    message: format!("virtual port '{}' already exists", spec.id),
+                                                                });
+                                                            } else {
+                                                                let id = spec.id.clone();
+                                                                active_virtual_ports.insert(id.clone(), spec);
+                                                                let _ = event_tx.send(BrokerEvent::VirtualPortAdded { id });
+                                                            }
+                                                        }
+                                                        Some(BrokerCommand::RemoveVirtualPort { id }) => {
+                                                            if active_virtual_ports.remove(&id).is_some() {
+                                                                let _ = event_tx.send(BrokerEvent::VirtualPortRemoved { id });
+                                                            } else {
+                                                                let _ = event_tx.send(BrokerEvent::Error {
+                                                                    code: ErrorCode::PortNotFound,
+                                                                    message: format!("virtual port '{}' not found", id),
+                                                                });
+                                                            }
+                                                        }
+                                                        Some(BrokerCommand::SetBaudRate {
                                                             client_id,
                                                             request_id,
-                                                            baud_rate: transport.baud_rate(),
-                                                            dtr: current_dtr,
-                                                            rts: current_rts,
-                                                            ok: false,
-                                                        });
-                                                        continue;
-                                                    }
-                                                    Some(_) => {
-                                                        // Other commands during reconnect – ignore for now.
-                                                        continue;
+                                                            ..
+                                                        })
+                                                        | Some(BrokerCommand::SetControlLines {
+                                                            client_id,
+                                                            request_id,
+                                                            ..
+                                                        })
+                                                        | Some(BrokerCommand::Purge {
+                                                            client_id,
+                                                            request_id,
+                                                            ..
+                                                        }) => {
+                                                            let _ = event_tx.send(BrokerEvent::ControlAck {
+                                                                client_id,
+                                                                request_id,
+                                                                baud_rate: transport.baud_rate(),
+                                                                dtr: current_dtr,
+                                                                rts: current_rts,
+                                                                ok: false,
+                                                            });
+                                                        }
+                                                        Some(_) => {}
                                                     }
                                                 }
+                                                _ = &mut backoff_sleep => {
+                                                    break;
+                                                }
                                             }
-                                            _ = tokio::time::sleep(backoff) => {}
+                                        }
+                                        if abort_reconnect {
+                                            break;
                                         }
 
                                         // Attempt reconnect.
@@ -593,6 +651,48 @@ impl BrokerEngine {
                                         message: e.to_string(),
                                     });
                                 }
+                            }
+                        }
+                        Some(BrokerCommand::QueryStatus) => {
+                            let snap = stats.snapshot(event_tx.receiver_count());
+                            let _ = event_tx.send(BrokerEvent::StatusSnapshot {
+                                state: current_state,
+                                stats: snap,
+                            });
+                        }
+                        Some(BrokerCommand::SetFraming(mode)) => {
+                            if let Err(e) = decoder.set_mode(mode) {
+                                let _ = event_tx.send(BrokerEvent::Error {
+                                    code: e.code(),
+                                    message: e.to_string(),
+                                });
+                            }
+                        }
+                        Some(BrokerCommand::AddVirtualPort(spec)) => {
+                            if spec.id.trim().is_empty() {
+                                let _ = event_tx.send(BrokerEvent::Error {
+                                    code: ErrorCode::InvalidConfig,
+                                    message: "virtual port id cannot be empty".to_string(),
+                                });
+                            } else if active_virtual_ports.contains_key(&spec.id) {
+                                let _ = event_tx.send(BrokerEvent::Error {
+                                    code: ErrorCode::InvalidConfig,
+                                    message: format!("virtual port '{}' already exists", spec.id),
+                                });
+                            } else {
+                                let id = spec.id.clone();
+                                active_virtual_ports.insert(id.clone(), spec);
+                                let _ = event_tx.send(BrokerEvent::VirtualPortAdded { id });
+                            }
+                        }
+                        Some(BrokerCommand::RemoveVirtualPort { id }) => {
+                            if active_virtual_ports.remove(&id).is_some() {
+                                let _ = event_tx.send(BrokerEvent::VirtualPortRemoved { id });
+                            } else {
+                                let _ = event_tx.send(BrokerEvent::Error {
+                                    code: ErrorCode::PortNotFound,
+                                    message: format!("virtual port '{}' not found", id),
+                                });
                             }
                         }
                         Some(BrokerCommand::SetBaudRate {

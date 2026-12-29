@@ -6,13 +6,23 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use crate::engine::BrokerHandle;
 use crate::protocol::{BrokerCommand, BrokerError, BrokerEvent, VirtualPortKind, VirtualPortSpec};
+
+/// Maximum concurrent client connections per virtual port listener (bounded resources).
+const MAX_IPC_CLIENTS: usize = 64;
+
+/// Maximum time to wait for a stalled IPC client socket write before disconnecting it.
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum time to wait for the accept/bridge task during `IpcServer::shutdown`.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ── constant_time_eq ──────────────────────────────────────────────────────────
 
@@ -194,7 +204,13 @@ impl IpcServer {
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.accept_task.take() {
-            let _ = task.await;
+            let abort_handle = task.abort_handle();
+            if tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, task)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
         }
         match &self.endpoint {
             BoundEndpoint::UnixSocket(path) => {
@@ -214,6 +230,9 @@ impl IpcServer {
 impl Drop for IpcServer {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
         #[cfg(unix)]
         match &self.endpoint {
             BoundEndpoint::UnixSocket(path) => {
@@ -241,11 +260,28 @@ fn spawn_tcp_accept_loop(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let client_counter = Arc::new(AtomicU64::new(1));
+        let client_permits = Arc::new(Semaphore::new(MAX_IPC_CLIENTS));
         loop {
             tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    tracing::debug!(port_id = %spec.id, "IPC accept loop shutting down");
+                    break;
+                }
                 result = listener.accept() => {
                     match result {
                         Ok((stream, peer_addr)) => {
+                            let Ok(permit) = Arc::clone(&client_permits).try_acquire_owned() else {
+                                tracing::warn!(
+                                    port_id = %spec.id,
+                                    %peer_addr,
+                                    max_clients = MAX_IPC_CLIENTS,
+                                    "IPC TCP connection rejected: client limit reached"
+                                );
+                                drop(stream);
+                                continue;
+                            };
+                            let _ = stream.set_nodelay(true);
                             let client_id = client_counter.fetch_add(1, Ordering::Relaxed);
                             tracing::info!(
                                 port_id = %spec.id,
@@ -257,8 +293,18 @@ fn spawn_tcp_accept_loop(
                             let handle = handle.clone();
                             let auth = auth.clone();
                             let read_only = spec.read_only;
+                            let client_shutdown_rx = shutdown_rx.clone();
                             tokio::spawn(async move {
-                                handle_client_stream(stream, client_id, handle, auth, read_only).await;
+                                let _permit = permit;
+                                handle_client_stream(
+                                    stream,
+                                    client_id,
+                                    handle,
+                                    auth,
+                                    read_only,
+                                    client_shutdown_rx,
+                                )
+                                .await;
                                 tracing::info!(port_id = %port_id, client_id, "IPC client disconnected");
                             });
                         }
@@ -266,10 +312,6 @@ fn spawn_tcp_accept_loop(
                             tracing::warn!(port_id = %spec.id, error = %e, "IPC accept error");
                         }
                     }
-                }
-                _ = wait_for_shutdown(&mut shutdown_rx) => {
-                    tracing::debug!(port_id = %spec.id, "IPC accept loop shutting down");
-                    break;
                 }
             }
         }
@@ -288,11 +330,26 @@ fn spawn_unix_accept_loop(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let client_counter = Arc::new(AtomicU64::new(1));
+        let client_permits = Arc::new(Semaphore::new(MAX_IPC_CLIENTS));
         loop {
             tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    tracing::debug!(port_id = %spec.id, "IPC Unix accept loop shutting down");
+                    break;
+                }
                 result = listener.accept() => {
                     match result {
                         Ok((stream, _peer_cred)) => {
+                            let Ok(permit) = Arc::clone(&client_permits).try_acquire_owned() else {
+                                tracing::warn!(
+                                    port_id = %spec.id,
+                                    max_clients = MAX_IPC_CLIENTS,
+                                    "IPC Unix connection rejected: client limit reached"
+                                );
+                                drop(stream);
+                                continue;
+                            };
                             let client_id = client_counter.fetch_add(1, Ordering::Relaxed);
                             tracing::info!(
                                 port_id = %spec.id,
@@ -303,8 +360,18 @@ fn spawn_unix_accept_loop(
                             let handle = handle.clone();
                             let auth = auth.clone();
                             let read_only = spec.read_only;
+                            let client_shutdown_rx = shutdown_rx.clone();
                             tokio::spawn(async move {
-                                handle_client_stream(stream, client_id, handle, auth, read_only).await;
+                                let _permit = permit;
+                                handle_client_stream(
+                                    stream,
+                                    client_id,
+                                    handle,
+                                    auth,
+                                    read_only,
+                                    client_shutdown_rx,
+                                )
+                                .await;
                                 tracing::info!(port_id = %port_id, client_id, "IPC Unix client disconnected");
                             });
                         }
@@ -312,10 +379,6 @@ fn spawn_unix_accept_loop(
                             tracing::warn!(port_id = %spec.id, error = %e, "IPC Unix accept error");
                         }
                     }
-                }
-                _ = wait_for_shutdown(&mut shutdown_rx) => {
-                    tracing::debug!(port_id = %spec.id, "IPC Unix accept loop shutting down");
-                    break;
                 }
             }
         }
@@ -325,6 +388,9 @@ fn spawn_unix_accept_loop(
 // ── Shutdown watcher ──────────────────────────────────────────────────────────
 
 async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
     loop {
         if rx.changed().await.is_err() {
             return;
@@ -343,17 +409,25 @@ async fn handle_client_stream<S>(
     handle: BrokerHandle,
     auth: IpcAuthPolicy,
     read_only: bool,
+    mut server_shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static,
 {
+    if *server_shutdown_rx.borrow() {
+        return;
+    }
+
     // ── Authentication phase ──
     if auth.token.is_some() {
         let mut auth_buf = [0u8; 512];
-        let read_result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            read_first_line(&mut stream, &mut auth_buf),
-        )
-        .await;
+        let read_result = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut server_shutdown_rx) => return,
+            res = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_first_line(&mut stream, &mut auth_buf),
+            ) => res,
+        };
 
         match read_result {
             Ok(Ok(Some(line_len))) => {
@@ -369,14 +443,21 @@ async fn handle_client_stream<S>(
                 };
 
                 if token_valid {
-                    if stream.write_all(b"OK\n").await.is_err() {
+                    if tokio::time::timeout(CLIENT_WRITE_TIMEOUT, stream.write_all(b"OK\n"))
+                        .await
+                        .is_err()
+                    {
                         tracing::warn!(client_id, "IPC auth OK write failed");
                         return;
                     }
                     tracing::debug!(client_id, "IPC client authenticated");
                 } else {
                     tracing::warn!(client_id, "IPC client authentication failed");
-                    let _ = stream.write_all(b"ERR UNAUTHORIZED\n").await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        stream.write_all(b"ERR UNAUTHORIZED\n"),
+                    )
+                    .await;
                     return;
                 }
             }
@@ -390,7 +471,11 @@ async fn handle_client_stream<S>(
             }
             Err(_) => {
                 tracing::warn!(client_id, "IPC auth: timeout");
-                let _ = stream.write_all(b"ERR UNAUTHORIZED\n").await;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    stream.write_all(b"ERR UNAUTHORIZED\n"),
+                )
+                .await;
                 return;
             }
         }
@@ -399,17 +484,27 @@ async fn handle_client_stream<S>(
     // ── Bridge phase ──
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut subscriber = handle.subscribe();
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, mut write_shutdown_rx) = watch::channel(false);
+    let mut read_shutdown_rx = shutdown_tx.subscribe();
     let (ro_tx, mut ro_rx) = tokio::sync::mpsc::channel::<()>(8);
 
     // Task: forward broker events & read-only notices -> socket
     let mut write_handle = tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut write_shutdown_rx) => {
+                    break;
+                }
                 evt = subscriber.recv() => {
                     match evt {
                         Some(BrokerEvent::RxData { payload, .. }) => {
-                            if writer.write_all(&payload).await.is_err() {
+                            let write_res = tokio::select! {
+                                biased;
+                                _ = wait_for_shutdown(&mut write_shutdown_rx) => break,
+                                res = tokio::time::timeout(CLIENT_WRITE_TIMEOUT, writer.write_all(&payload)) => res,
+                            };
+                            if !matches!(write_res, Ok(Ok(()))) {
                                 break;
                             }
                         }
@@ -420,12 +515,16 @@ async fn handle_client_stream<S>(
                     }
                 }
                 notice = ro_rx.recv() => {
-                    if notice.is_some() && writer.write_all(b"ERR READ_ONLY\n").await.is_err() {
-                        break;
+                    if notice.is_some() {
+                        let write_res = tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut write_shutdown_rx) => break,
+                            res = tokio::time::timeout(CLIENT_WRITE_TIMEOUT, writer.write_all(b"ERR READ_ONLY\n")) => res,
+                        };
+                        if !matches!(write_res, Ok(Ok(()))) {
+                            break;
+                        }
                     }
-                }
-                _ = shutdown_rx.changed() => {
-                    break;
                 }
             }
         }
@@ -436,7 +535,12 @@ async fn handle_client_stream<S>(
     let handle_read = handle.clone();
     let mut read_task = tokio::spawn(async move {
         loop {
-            match reader.read(&mut read_buf).await {
+            let read_res = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut read_shutdown_rx) => break,
+                res = reader.read(&mut read_buf) => res,
+            };
+            match read_res {
                 Ok(0) => break, // EOF
                 Ok(n) => {
                     if read_only {
@@ -446,8 +550,16 @@ async fn handle_client_stream<S>(
                             client_id,
                             payload: Bytes::copy_from_slice(&read_buf[..n]),
                         };
-                        if handle_read.send_command(cmd).await.is_err() {
-                            break;
+                        match handle_read.try_send_command(cmd) {
+                            Ok(()) => {}
+                            Err(BrokerError::BackpressureFull(_)) => {
+                                // Drop under TX backpressure instead of blocking shutdown/read loop.
+                                tracing::debug!(
+                                    client_id,
+                                    "IPC client TX dropped: command queue full"
+                                );
+                            }
+                            Err(_) => break,
                         }
                     }
                 }
@@ -456,15 +568,29 @@ async fn handle_client_stream<S>(
         }
     });
 
-    // Wait for either task to finish, then shut down the other.
+    // Wait for either task to finish or server shutdown, then cleanly tear down both.
     tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut server_shutdown_rx) => {}
         _ = &mut write_handle => {}
         _ = &mut read_task => {}
     }
 
     let _ = shutdown_tx.send(true);
-    let _ = write_handle.await;
-    let _ = read_task.await;
+    let write_abort = write_handle.abort_handle();
+    if tokio::time::timeout(Duration::from_millis(500), write_handle)
+        .await
+        .is_err()
+    {
+        write_abort.abort();
+    }
+    let read_abort = read_task.abort_handle();
+    if tokio::time::timeout(Duration::from_millis(500), read_task)
+        .await
+        .is_err()
+    {
+        read_abort.abort();
+    }
 }
 
 // ── Helper: read first line (bounded) ─────────────────────────────────────────
@@ -599,5 +725,50 @@ mod tests {
         // Cleanup.
         let _ = std::fs::remove_file(&sock_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[tokio::test]
+    async fn ipc_shutdown_disconnects_idle_clients_promptly() {
+        use crate::engine::{BrokerEngine, ReconnectPolicy};
+        use crate::protocol::PortConfig;
+        use crate::transport::mock::{MockSerialConfig, MockSerialDriver};
+
+        let (driver, _mock_handle) =
+            MockSerialDriver::pair(MockSerialConfig::default()).expect("mock pair");
+        let (handle, engine_task) =
+            BrokerEngine::spawn(PortConfig::default(), driver, ReconnectPolicy::default())
+                .expect("spawn");
+
+        let spec = VirtualPortSpec {
+            id: "idle-tcp".to_string(),
+            kind: VirtualPortKind::TcpLoopback { port: 0 },
+            read_only: false,
+        };
+        let server = IpcServer::bind(spec, handle.clone(), IpcAuthPolicy::default())
+            .await
+            .expect("bind tcp");
+        let addr = match server.endpoint() {
+            BoundEndpoint::TcpLoopback(a) => *a,
+            other => panic!("unexpected endpoint: {other:?}"),
+        };
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Shutdown server while client is still open and idle.
+        tokio::time::timeout(Duration::from_millis(500), server.shutdown())
+            .await
+            .expect("IpcServer::shutdown must not hang with active idle clients");
+
+        // Connected client must see EOF promptly rather than staying wedged open.
+        let mut buf = [0u8; 16];
+        let eof = tokio::time::timeout(Duration::from_millis(500), client.read(&mut buf))
+            .await
+            .expect("client must observe server shutdown")
+            .expect("read");
+        assert_eq!(eof, 0);
+
+        let _ = handle.shutdown().await;
+        let _ = engine_task.await;
     }
 }

@@ -4,11 +4,10 @@ use crate::app::{vport_kind_summary, ActiveDialog, SerialBrokerApp, VportTranspo
 use crate::commands::GuiCommand;
 use crate::config::{RailTab, SavedVirtualPort};
 use crate::session::VirtualPortRuntime;
-use broker_core::platform::active_lock_holder_pid;
-use broker_core::platform::privilege::has_rw_access;
 use broker_core::VirtualPortKind;
 use eframe::egui;
 use std::path::Path;
+use std::time::Instant;
 
 /// Render the 40px Activity Rail and (when open) the single left sidebar.
 pub fn render_sidebar_and_rail(ctx: &egui::Context, app: &mut SerialBrokerApp) {
@@ -144,7 +143,13 @@ fn render_sessions_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
                             ui.colored_label(egui::Color32::from_rgb(235, 195, 65), "★");
                         }
                         ui.strong(&sess.name);
-                        if let Some(pid) = active_lock_holder_pid(sess.effective_port_path()) {
+                        let lock_pid = sess
+                            .stable_id
+                            .as_deref()
+                            .filter(|_| sess.prefer_stable_id)
+                            .and_then(|st| app.cached_lock_holder_pid(st))
+                            .or_else(|| app.cached_lock_holder_pid(&sess.port_path));
+                        if let Some(pid) = lock_pid {
                             if pid == std::process::id() {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(63, 185, 80),
@@ -277,8 +282,8 @@ fn render_ports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
                 continue;
             }
 
-            let needs_perm = !has_rw_access(Path::new(&port.port_name));
-            let holder = active_lock_holder_pid(&port.port_name);
+            let needs_perm = !app.cached_has_rw_access(&port.port_name);
+            let holder = app.cached_lock_holder_pid(&port.port_name);
             let my_pid = std::process::id();
             let status_suffix = match holder {
                 Some(pid) if pid == my_pid => " [THIS APP]".to_string(),
@@ -367,6 +372,9 @@ fn render_vports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
                     unix_path: format!("/tmp/serialbroker-{default_id}.sock"),
                     token_input: String::new(),
                     editing_index: None,
+                    conflict_msg: None,
+                    last_conflict_key: None,
+                    last_conflict_at: Instant::now(),
                 });
             }
         });
@@ -564,6 +572,9 @@ fn render_vports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
             unix_path,
             token_input,
             editing_index: Some(idx),
+            conflict_msg: None,
+            last_conflict_key: None,
+            last_conflict_at: Instant::now(),
         });
     }
     if let Some(id) = delete_id {

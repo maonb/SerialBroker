@@ -29,6 +29,7 @@ pub const fn is_rfc2217_client_id(client_id: u64) -> bool {
 const OUTBOUND_QUEUE_CAPACITY: usize = 256;
 const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const DTR_COALESCE_WINDOW: Duration = Duration::from_millis(200);
+const RFC2217_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ── Telnet & RFC2217 protocol constants ───────────────────────────────────────
 
@@ -326,18 +327,24 @@ async fn handle_rfc2217_client(
     let write_task = tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut stop_rx) => {
+                    break;
+                }
                 chunk = out_rx.recv() => {
                     match chunk {
                         Some(data) => {
-                            if writer.write_all(&data).await.is_err() {
+                            let write_res = tokio::select! {
+                                biased;
+                                _ = wait_for_shutdown(&mut stop_rx) => break,
+                                res = tokio::time::timeout(RFC2217_WRITE_TIMEOUT, writer.write_all(&data)) => res,
+                            };
+                            if !matches!(write_res, Ok(Ok(()))) {
                                 break;
                             }
                         }
                         None => break,
                     }
-                }
-                _ = wait_for_shutdown(&mut stop_rx) => {
-                    break;
                 }
             }
         }
@@ -351,12 +358,21 @@ async fn handle_rfc2217_client(
     let event_task = tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut stop_rx_evt) => {
+                    break;
+                }
                 evt = subscriber.recv() => {
                     match evt {
                         Some(BrokerEvent::RxData { payload, .. }) => {
                             let escaped = escape_iac(&payload);
-                            if out_tx_evt.send(escaped).await.is_err() {
-                                break;
+                            // Never block ControlAck delivery or shutdown on a slow client.
+                            match out_tx_evt.try_send(escaped) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    tracing::debug!(client_id, "RFC2217 outbound queue full; dropping RX chunk");
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
                             }
                         }
                         Some(BrokerEvent::ControlAck {
@@ -383,9 +399,6 @@ async fn handle_rfc2217_client(
                         Some(_) => {}
                         None => break,
                     }
-                }
-                _ = wait_for_shutdown(&mut stop_rx_evt) => {
-                    break;
                 }
             }
         }
@@ -685,7 +698,8 @@ async fn handle_rfc2217_client(
     }
 
     // Restore original baud rate & release DTR/RTS lines after flashing finishes
-    if !read_only {
+    // (skip waiting when the server itself is shutting down).
+    if !read_only && !*server_shutdown_rx.borrow() {
         if initial_baud > 0 && current_baud != initial_baud {
             let _ = send_control_and_wait(&handle, &pending, &req_counter, |request_id| {
                 BrokerCommand::SetBaudRate {
@@ -708,8 +722,20 @@ async fn handle_rfc2217_client(
     }
 
     let _ = stop_tx.send(true);
-    let _ = event_task.await;
-    let _ = write_task.await;
+    let event_abort = event_task.abort_handle();
+    if tokio::time::timeout(Duration::from_millis(500), event_task)
+        .await
+        .is_err()
+    {
+        event_abort.abort();
+    }
+    let write_abort = write_task.abort_handle();
+    if tokio::time::timeout(Duration::from_millis(500), write_task)
+        .await
+        .is_err()
+    {
+        write_abort.abort();
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

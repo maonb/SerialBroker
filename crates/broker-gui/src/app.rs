@@ -7,13 +7,18 @@ use crate::config::{
     DEFAULT_TERMINAL_FONT_SIZE,
 };
 use crate::session::{
-    ConnectionSession, DisplayFormat, GuiLogEntry, VirtualPortRuntime, CLIENT_ID_GUI_SEND_BAR,
-    CLIENT_ID_GUI_TERMINAL,
+    format_payload_bounded, ConnectionSession, DisplayFormat, GuiLogEntry, VirtualPortRuntime,
+    CLIENT_ID_GUI_SEND_BAR, CLIENT_ID_GUI_TERMINAL,
 };
 use crate::terminal::{split_paste_chunks, LineEnding, SearchMatch, SelectionGranularity, TermPos};
 use crate::toast::ToastManager;
 use crate::ui;
 use broker_core::diagnostics::export_diagnostic_bundle;
+use broker_core::platform::active_lock_holder_pid;
+use broker_core::platform::privilege::{
+    current_username, has_rw_access, run_privileged, Escalator, PrivilegeOutcome, PrivilegedAction,
+    SecretPassword,
+};
 use broker_core::transport::scanner::{scan_os_ports, ScannedPort};
 #[cfg(test)]
 use broker_core::VirtualPortSpec;
@@ -22,9 +27,11 @@ use broker_core::{
     VirtualPortKind,
 };
 use eframe::egui;
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
 /// Inter-line pacing delay when sending multi-line clipboard pastes over UART
 /// so hardware RX FIFOs and target shells/bootloaders do not drop characters.
@@ -38,6 +45,24 @@ pub const MAX_FPS: u32 = 60;
 
 /// Maximum events to process per frame to prevent UI stalls.
 pub const MAX_EVENTS_PER_FRAME: usize = 256;
+
+/// Maximum RX/TX payload bytes drained per UI frame (keeps high-speed bursts smooth at 60 FPS).
+pub const MAX_BYTES_PER_FRAME: usize = 128 * 1024;
+
+/// Maximum queued chunks in `paste_queue` (enforces bounded memory).
+pub const MAX_PASTE_CHUNKS: usize = 4096;
+
+/// Maximum bytes rendered per Packet Log row preview.
+const MAX_PACKET_LOG_PREVIEW_BYTES: usize = 512;
+
+/// Minimum interval between automatic live-stream search rescans (query edits remain instant).
+const SEARCH_RESCAN_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Low-CPU repaint interval when disconnected and completely idle.
+const IDLE_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Capacity of the bounded background-worker result channel.
+const BG_RESULT_CHANNEL_CAPACITY: usize = 16;
 
 /// Clamp FPS value to the valid range [MIN_FPS, MAX_FPS].
 pub fn clamp_fps(fps: u32) -> u32 {
@@ -230,6 +255,37 @@ pub enum PrivilegeMode {
     PermanentDialout,
 }
 
+/// Snapshot produced asynchronously by the background OS port & lock scanner.
+#[derive(Debug)]
+pub struct PortScanSnapshot {
+    pub ports: Result<Vec<ScannedPort>, String>,
+    pub rw_access: HashMap<String, bool>,
+    pub lock_pids: HashMap<String, Option<u32>>,
+    pub notify_user: bool,
+}
+
+/// Async background worker results delivered non-blockingly to the UI thread.
+#[derive(Debug)]
+pub enum BackgroundResult {
+    PortScan(PortScanSnapshot),
+    ConfigSaveError(String),
+    DiagnosticsExported(Result<PathBuf, String>),
+    PrivilegeDone {
+        device: String,
+        outcome: Result<PrivilegeOutcome, String>,
+    },
+}
+
+/// Cached filtered & formatted Packet Log entries to avoid per-frame O(N) formatting.
+#[derive(Debug, Default)]
+pub struct PacketLogCache {
+    pub logs_revision: u64,
+    pub filter_text: String,
+    pub display_format: Option<DisplayFormat>,
+    pub valid: bool,
+    pub entries: Vec<String>,
+}
+
 /// Active modal dialog state.
 #[derive(Debug, Clone)]
 pub enum ActiveDialog {
@@ -245,12 +301,16 @@ pub enum ActiveDialog {
         unix_path: String,
         token_input: String,
         editing_index: Option<usize>,
+        conflict_msg: Option<String>,
+        last_conflict_key: Option<(VportTransportKind, String, u16)>,
+        last_conflict_at: Instant,
     },
     PrivilegePrompt {
         device: String,
         mode: PrivilegeMode,
         password: String,
         use_pkexec: bool,
+        in_progress: bool,
         error: Option<String>,
         attempts: u8,
     },
@@ -274,6 +334,7 @@ pub struct TerminalSearchState {
     pub last_revision: u64,
     pub last_query: String,
     pub last_case_sensitive: bool,
+    pub last_rescan_at: Instant,
 }
 
 impl Default for TerminalSearchState {
@@ -290,6 +351,7 @@ impl Default for TerminalSearchState {
             last_revision: u64::MAX,
             last_query: String::new(),
             last_case_sensitive: false,
+            last_rescan_at: Instant::now() - SEARCH_RESCAN_MIN_INTERVAL,
         }
     }
 }
@@ -363,10 +425,19 @@ pub struct SerialBrokerApp {
     /// Live connection runtime state.
     pub session: ConnectionSession,
 
-    /// Scanned OS serial ports.
+    /// Scanned OS serial ports & non-blocking status caches (populated off the UI thread).
     pub scanned_ports: Vec<ScannedPort>,
+    pub port_rw_cache: HashMap<String, bool>,
+    pub lock_pid_cache: HashMap<String, Option<u32>>,
     pub last_port_scan: Instant,
+    pub port_scan_in_flight: bool,
     pub session_filter: String,
+
+    /// Bounded background task result channel & serialized config-save mutex.
+    bg_tx: mpsc::Sender<BackgroundResult>,
+    bg_rx: mpsc::Receiver<BackgroundResult>,
+    config_save_lock: Arc<tokio::sync::Mutex<()>>,
+    pub last_window_title: String,
 
     /// Terminal UI interaction state.
     pub auto_scroll: bool,
@@ -393,9 +464,10 @@ pub struct SerialBrokerApp {
     pub next_repeat_at: Instant,
     control_request_counter: u64,
 
-    /// Packet Log display state.
+    /// Packet Log display state & cache.
     pub display_format: DisplayFormat,
     pub filter_text: String,
+    pub packet_log_cache: PacketLogCache,
 
     /// Toasts and Event Log.
     pub toasts: ToastManager,
@@ -412,6 +484,7 @@ impl SerialBrokerApp {
     pub fn new_headless(fps: u32) -> Self {
         let mut config = AppConfig::default();
         config.ui.target_fps = clamp_fps(fps);
+        let (bg_tx, bg_rx) = mpsc::channel(BG_RESULT_CHANNEL_CAPACITY);
         Self {
             runtime: None,
             config_path: None,
@@ -427,8 +500,15 @@ impl SerialBrokerApp {
             },
             session: ConnectionSession::new(),
             scanned_ports: Vec::new(),
+            port_rw_cache: HashMap::new(),
+            lock_pid_cache: HashMap::new(),
             last_port_scan: Instant::now(),
+            port_scan_in_flight: false,
             session_filter: String::new(),
+            bg_tx,
+            bg_rx,
+            config_save_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_window_title: String::new(),
             auto_scroll: true,
             terminal_focused: false,
             focus_terminal_next_frame: false,
@@ -449,6 +529,7 @@ impl SerialBrokerApp {
             control_request_counter: 1,
             display_format: DisplayFormat::Raw,
             filter_text: String::new(),
+            packet_log_cache: PacketLogCache::default(),
             toasts: ToastManager::new(),
             dialog: None,
             pending_command: None,
@@ -484,7 +565,20 @@ impl SerialBrokerApp {
         }
 
         if let Ok(ports) = scan_os_ports() {
+            for p in &ports {
+                app.port_rw_cache
+                    .insert(p.port_name.clone(), has_rw_access(Path::new(&p.port_name)));
+                app.lock_pid_cache
+                    .insert(p.port_name.clone(), active_lock_holder_pid(&p.port_name));
+            }
             app.scanned_ports = ports;
+        }
+        for s in &app.config.sessions {
+            let eff = s.effective_port_path().to_string();
+            if !eff.is_empty() && !app.lock_pid_cache.contains_key(&eff) {
+                app.lock_pid_cache
+                    .insert(eff.clone(), active_lock_holder_pid(&eff));
+            }
         }
 
         // Restore last selected session if available
@@ -586,6 +680,10 @@ impl SerialBrokerApp {
     }
 
     /// Persist config if dirty and debounce window elapsed (or `force == true`).
+    ///
+    /// Runtime debounced saves execute asynchronously on the Tokio blocking pool so
+    /// `fsync()` never stalls the 60 FPS UI thread; `force == true` (used in `Drop`)
+    /// writes synchronously to guarantee durability on exit.
     pub fn maybe_save_config(&mut self, force: bool) {
         if !self.config_dirty {
             return;
@@ -594,6 +692,28 @@ impl SerialBrokerApp {
             return;
         }
         if let Some(ref path) = self.config_path {
+            if !force {
+                if let Some(ref rt) = self.runtime {
+                    let path_owned = path.clone();
+                    let cfg_snapshot = self.config.clone();
+                    let deleted = std::mem::take(&mut self.deleted_session_ids);
+                    let lock = Arc::clone(&self.config_save_lock);
+                    let tx = self.bg_tx.clone();
+                    rt.spawn(async move {
+                        let _guard = lock.lock().await;
+                        let res = tokio::task::spawn_blocking(move || {
+                            save_config_atomic(&path_owned, &cfg_snapshot, &deleted)
+                        })
+                        .await;
+                        if let Ok(Err(e)) = res {
+                            let _ = tx.try_send(BackgroundResult::ConfigSaveError(e));
+                        }
+                    });
+                    self.config_dirty = false;
+                    self.last_config_save = Instant::now();
+                    return;
+                }
+            }
             if let Err(e) = save_config_atomic(path, &self.config, &self.deleted_session_ids) {
                 self.toasts.error(format!("Config save failed: {e}"));
             } else {
@@ -604,16 +724,239 @@ impl SerialBrokerApp {
         self.last_config_save = Instant::now();
     }
 
-    /// Refresh OS serial port list.
+    /// Cached non-blocking lookup of whether the current user has R/W access to `port_path`.
+    pub fn cached_has_rw_access(&self, port_path: &str) -> bool {
+        self.port_rw_cache.get(port_path).copied().unwrap_or(true)
+    }
+
+    /// Cached non-blocking lookup of the active SerialBroker lock-holder PID for `port_path`.
+    pub fn cached_lock_holder_pid(&self, port_path: &str) -> Option<u32> {
+        self.lock_pid_cache.get(port_path).copied().flatten()
+    }
+
+    /// Spawn an async background OS port, permission, and lockfile scan (zero UI stalls).
+    pub fn trigger_port_scan(&mut self, notify_user: bool) {
+        if self.port_scan_in_flight {
+            return;
+        }
+        self.last_port_scan = Instant::now();
+        let session_ports: Vec<String> = self
+            .config
+            .sessions
+            .iter()
+            .flat_map(|s| {
+                let mut v = vec![s.port_path.clone()];
+                if let Some(ref st) = s.stable_id {
+                    if !st.trim().is_empty() {
+                        v.push(st.clone());
+                    }
+                }
+                v
+            })
+            .filter(|p| !p.trim().is_empty())
+            .collect();
+
+        if let Some(ref rt) = self.runtime {
+            self.port_scan_in_flight = true;
+            let tx = self.bg_tx.clone();
+            rt.spawn_blocking(move || {
+                let snapshot = run_port_scan_blocking(session_ports, notify_user);
+                let _ = tx.try_send(BackgroundResult::PortScan(snapshot));
+            });
+        } else {
+            // Headless unit test fallback
+            let snapshot = run_port_scan_blocking(session_ports, notify_user);
+            self.apply_port_scan_snapshot(snapshot);
+        }
+    }
+
+    /// Refresh OS serial port list asynchronously.
     pub fn refresh_ports(&mut self) {
-        match scan_os_ports() {
-            Ok(ports) => {
-                let count = ports.len();
-                self.scanned_ports = ports;
-                self.toasts.info(format!("Found {count} serial port(s)"));
+        self.trigger_port_scan(true);
+    }
+
+    /// Run an allowlisted privilege escalation (`sudo -S` or `pkexec`) off the UI thread.
+    pub fn spawn_privilege_task(
+        &mut self,
+        device: String,
+        mode: PrivilegeMode,
+        password: Option<String>,
+        use_pkexec: bool,
+    ) {
+        let tx = self.bg_tx.clone();
+        let user = current_username();
+        let dev_for_msg = device.clone();
+        // Wrap password(s) in SecretPassword immediately so every buffer is volatile-zeroed on drop.
+        let (secret_primary, secret_secondary) = match password {
+            Some(pw) => {
+                let sec2 = if matches!(mode, PrivilegeMode::PermanentDialout) {
+                    Some(SecretPassword::new(pw.clone()))
+                } else {
+                    None
+                };
+                (Some(SecretPassword::new(pw)), sec2)
+            }
+            None => (None, None),
+        };
+
+        std::thread::spawn(move || {
+            let primary_action = match mode {
+                PrivilegeMode::TempAcl => PrivilegedAction::GrantTempAcl {
+                    device: PathBuf::from(device.trim()),
+                },
+                PrivilegeMode::PermanentDialout => PrivilegedAction::AddUserToGroup {
+                    group: "dialout".to_string(),
+                },
+            };
+            let escalator = if use_pkexec {
+                Escalator::Pkexec
+            } else {
+                Escalator::SudoStdin(
+                    secret_primary.unwrap_or_else(|| SecretPassword::new(String::new())),
+                )
+            };
+            let res = run_privileged(&primary_action, &user, escalator);
+            let final_res = match res {
+                Ok(PrivilegeOutcome::Success { stdout }) => {
+                    if matches!(mode, PrivilegeMode::PermanentDialout) {
+                        let acl = PrivilegedAction::GrantTempAcl {
+                            device: PathBuf::from(device.trim()),
+                        };
+                        let esc2 = if use_pkexec {
+                            Escalator::Pkexec
+                        } else {
+                            Escalator::SudoStdin(
+                                secret_secondary
+                                    .unwrap_or_else(|| SecretPassword::new(String::new())),
+                            )
+                        };
+                        let _ = run_privileged(&acl, &user, esc2);
+                    }
+                    Ok(PrivilegeOutcome::Success { stdout })
+                }
+                Ok(other) => Ok(other),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.try_send(BackgroundResult::PrivilegeDone {
+                device: dev_for_msg,
+                outcome: final_res,
+            });
+        });
+    }
+
+    fn apply_port_scan_snapshot(&mut self, snapshot: PortScanSnapshot) {
+        self.port_scan_in_flight = false;
+        self.port_rw_cache = snapshot.rw_access;
+        self.lock_pid_cache = snapshot.lock_pids;
+        match snapshot.ports {
+            Ok(new_ports) => {
+                if snapshot.notify_user {
+                    self.toasts
+                        .info(format!("Found {} serial port(s)", new_ports.len()));
+                } else {
+                    for p in &new_ports {
+                        let is_legacy = p.port_name.starts_with("/dev/ttyS")
+                            && p.adapter_hint.is_none()
+                            && p.stable_id.is_none();
+                        if is_legacy {
+                            continue;
+                        }
+                        let existed = self
+                            .scanned_ports
+                            .iter()
+                            .any(|old| old.port_name == p.port_name);
+                        if !existed {
+                            let hint = p.adapter_hint.as_deref().unwrap_or("Serial");
+                            self.toasts
+                                .info(format!("Device plugged in: {} ({hint})", p.port_name));
+                        }
+                    }
+                }
+                self.scanned_ports = new_ports;
             }
             Err(e) => {
-                self.toasts.error(format!("Port scan failed: {e}"));
+                if snapshot.notify_user {
+                    self.toasts.error(format!("Port scan failed: {e}"));
+                }
+            }
+        }
+    }
+
+    fn poll_background_results(&mut self) {
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            match msg {
+                BackgroundResult::PortScan(snapshot) => self.apply_port_scan_snapshot(snapshot),
+                BackgroundResult::ConfigSaveError(err) => {
+                    self.toasts.error(format!("Config save failed: {err}"));
+                }
+                BackgroundResult::DiagnosticsExported(Ok(path)) => {
+                    self.toasts
+                        .success(format!("Diagnostics exported to {}", path.display()));
+                }
+                BackgroundResult::DiagnosticsExported(Err(err)) => {
+                    self.toasts.error(format!("Export failed: {err}"));
+                }
+                BackgroundResult::PrivilegeDone { device, outcome } => {
+                    let mut should_reconnect = false;
+                    let mut close_dialog = false;
+                    if let Some(ActiveDialog::PrivilegePrompt {
+                        ref mut in_progress,
+                        ref mut error,
+                        ref mut attempts,
+                        ..
+                    }) = self.dialog
+                    {
+                        *in_progress = false;
+                        match outcome {
+                            Ok(PrivilegeOutcome::Success { .. }) => {
+                                self.toasts
+                                    .success(format!("Permissions granted for {device}"));
+                                close_dialog = true;
+                                should_reconnect = true;
+                            }
+                            Ok(PrivilegeOutcome::WrongPassword) => {
+                                *attempts = attempts.saturating_add(1);
+                                *error = Some(format!(
+                                    "Incorrect sudo password (attempt {}/3).",
+                                    *attempts
+                                ));
+                            }
+                            Ok(PrivilegeOutcome::NotInSudoers) => {
+                                *error = Some(
+                                    "User is not in sudoers. Use 'Copy Command' as root."
+                                        .to_string(),
+                                );
+                            }
+                            Ok(PrivilegeOutcome::ToolMissing(tool)) => {
+                                *error = Some(format!(
+                                    "Required tool missing: {tool} (install `acl` package for setfacl)."
+                                ));
+                            }
+                            Ok(PrivilegeOutcome::Cancelled) => {
+                                *error = Some("Authentication cancelled.".to_string());
+                            }
+                            Ok(PrivilegeOutcome::Failed(msg)) => {
+                                *error = Some(format!("Command failed: {msg}"));
+                            }
+                            Err(e) => {
+                                *error = Some(format!("Validation error: {e}"));
+                            }
+                        }
+                    } else if matches!(outcome, Ok(PrivilegeOutcome::Success { .. })) {
+                        self.toasts
+                            .success(format!("Permissions granted for {device}"));
+                        should_reconnect = true;
+                    }
+                    if close_dialog {
+                        self.dialog = None;
+                    }
+                    if should_reconnect {
+                        self.port_rw_cache.insert(device, true);
+                        if let Err(e) = self.connect() {
+                            self.toasts.error(format!("Reconnect failed: {e}"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -643,6 +986,9 @@ impl SerialBrokerApp {
             return Err(err);
         }
         self.focus_terminal_next_frame = true;
+        self.lock_pid_cache
+            .insert(port_label.clone(), Some(std::process::id()));
+        self.trigger_port_scan(false);
 
         let msg = if mock_mode {
             format!("Connected (Mock): {port_label} @ {baud}")
@@ -678,7 +1024,12 @@ impl SerialBrokerApp {
     /// Gracefully disconnect while preserving all saved virtual port definitions.
     pub fn disconnect(&mut self) {
         self.paste_queue.clear();
+        let prev_port = self.current_profile().effective_port_path().to_string();
         self.session.disconnect(self.runtime.as_ref());
+        if !prev_port.is_empty() {
+            self.lock_pid_cache.insert(prev_port, None);
+        }
+        self.trigger_port_scan(false);
         self.toasts.info("Disconnected");
     }
 
@@ -1006,7 +1357,7 @@ impl SerialBrokerApp {
         }
     }
 
-    /// Filtered and formatted packet log entries.
+    /// Filtered and formatted packet log entries (bounded payload preview per row).
     pub fn filtered_logs(&self) -> Vec<String> {
         let filter_lower = self.filter_text.to_lowercase();
         self.session
@@ -1023,13 +1374,37 @@ impl SerialBrokerApp {
                     format!(
                         "{}: {}",
                         entry.text,
-                        crate::session::format_payload(payload, self.display_format)
+                        format_payload_bounded(
+                            payload,
+                            self.display_format,
+                            MAX_PACKET_LOG_PREVIEW_BYTES
+                        )
                     )
                 } else {
                     entry.text.clone()
                 }
             })
             .collect()
+    }
+
+    /// Cached filtered and formatted packet log entries (O(1) when logs, filter, and format are unchanged).
+    pub fn filtered_logs_cached(&mut self) -> &[String] {
+        let rev = self.session.logs_revision;
+        let unchanged = self.packet_log_cache.valid
+            && self.packet_log_cache.logs_revision == rev
+            && self.packet_log_cache.display_format == Some(self.display_format)
+            && self.packet_log_cache.filter_text == self.filter_text;
+        if !unchanged {
+            let entries = self.filtered_logs();
+            self.packet_log_cache = PacketLogCache {
+                logs_revision: rev,
+                filter_text: self.filter_text.clone(),
+                display_format: Some(self.display_format),
+                valid: true,
+                entries,
+            };
+        }
+        &self.packet_log_cache.entries
     }
 
     /// Open the in-app sudo privilege escalation dialog for `device`.
@@ -1039,37 +1414,18 @@ impl SerialBrokerApp {
             mode: PrivilegeMode::TempAcl,
             password: String::new(),
             use_pkexec: false,
+            in_progress: false,
             error: None,
             attempts: 0,
         });
     }
 
-    /// Background 2-second port auto-refresh with hotplug toast notification.
+    /// Background 2-second port auto-refresh (non-blocking, runs on Tokio blocking pool).
     fn poll_hotplug_ports(&mut self) {
         if self.runtime.is_none() || self.last_port_scan.elapsed() < Duration::from_secs(2) {
             return;
         }
-        self.last_port_scan = Instant::now();
-        if let Ok(new_ports) = scan_os_ports() {
-            for p in &new_ports {
-                let is_legacy = p.port_name.starts_with("/dev/ttyS")
-                    && p.adapter_hint.is_none()
-                    && p.stable_id.is_none();
-                if is_legacy {
-                    continue;
-                }
-                let existed = self
-                    .scanned_ports
-                    .iter()
-                    .any(|old| old.port_name == p.port_name);
-                if !existed {
-                    let hint = p.adapter_hint.as_deref().unwrap_or("Serial");
-                    self.toasts
-                        .info(format!("Device plugged in: {} ({hint})", p.port_name));
-                }
-            }
-            self.scanned_ports = new_ports;
-        }
+        self.trigger_port_scan(false);
     }
 
     /// Execute a registered `GuiCommand`.
@@ -1160,13 +1516,23 @@ impl SerialBrokerApp {
             GuiCommand::ExportDiagnostics => {
                 let logs = self.filtered_logs();
                 let output_path = std::env::temp_dir().join("serialbroker_diagnostics.txt");
-                match export_diagnostic_bundle(&output_path, &logs) {
-                    Ok(path) => {
-                        self.toasts
-                            .success(format!("Diagnostics exported to {}", path.display()));
-                    }
-                    Err(e) => {
-                        self.toasts.error(format!("Export failed: {e}"));
+                if let Some(ref rt) = self.runtime {
+                    let tx = self.bg_tx.clone();
+                    self.toasts.info("Exporting diagnostics bundle...");
+                    rt.spawn_blocking(move || {
+                        let res = export_diagnostic_bundle(&output_path, &logs)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.try_send(BackgroundResult::DiagnosticsExported(res));
+                    });
+                } else {
+                    match export_diagnostic_bundle(&output_path, &logs) {
+                        Ok(path) => {
+                            self.toasts
+                                .success(format!("Diagnostics exported to {}", path.display()));
+                        }
+                        Err(e) => {
+                            self.toasts.error(format!("Export failed: {e}"));
+                        }
                     }
                 }
             }
@@ -1245,11 +1611,19 @@ impl SerialBrokerApp {
         }
         let remaining: Vec<Vec<u8>> = chunks.collect();
         if !remaining.is_empty() {
+            let room = MAX_PASTE_CHUNKS.saturating_sub(self.paste_queue.len());
             let total_chunks = remaining.len() + 1;
-            self.paste_queue.extend(remaining);
+            let truncated = remaining.len().saturating_sub(room);
+            self.paste_queue.extend(remaining.into_iter().take(room));
             self.next_paste_at = Instant::now() + PASTE_LINE_DELAY;
-            self.toasts
-                .info(format!("Pasting {total_chunks} lines/chunks..."));
+            if truncated > 0 {
+                self.toasts.warn(format!(
+                    "Paste exceeded {MAX_PASTE_CHUNKS}-chunk limit; truncated {truncated} chunk(s)"
+                ));
+            } else {
+                self.toasts
+                    .info(format!("Pasting {total_chunks} lines/chunks..."));
+            }
         }
     }
 
@@ -1282,9 +1656,7 @@ impl SerialBrokerApp {
 
     /// Returns true when the terminal pane (rather than the Welcome view) is visible.
     pub fn is_terminal_visible(&self) -> bool {
-        self.session.is_connected()
-            || self.session.terminal.line_count() > 1
-            || !self.session.terminal.plain_text().trim().is_empty()
+        self.session.is_connected() || self.session.terminal.has_non_empty_content()
     }
 
     /// Open (or re-focus) the in-terminal search bar (`Ctrl+F`).
@@ -1329,6 +1701,12 @@ impl SerialBrokerApp {
         if !query_changed && rev == self.terminal_search.last_revision {
             return;
         }
+        // Throttle automatic live-stream re-indexing to 4 Hz while keeping user query edits instant.
+        if !query_changed
+            && self.terminal_search.last_rescan_at.elapsed() < SEARCH_RESCAN_MIN_INTERVAL
+        {
+            return;
+        }
 
         self.terminal_search.matches = self.session.terminal.find_matches(
             &self.terminal_search.query,
@@ -1337,6 +1715,7 @@ impl SerialBrokerApp {
         self.terminal_search.last_revision = rev;
         self.terminal_search.last_query = self.terminal_search.query.clone();
         self.terminal_search.last_case_sensitive = self.terminal_search.case_sensitive;
+        self.terminal_search.last_rescan_at = Instant::now();
 
         if self.terminal_search.matches.is_empty() {
             self.terminal_search.current_match = None;
@@ -1453,7 +1832,7 @@ impl SerialBrokerApp {
             // Keep rail visible; user can still toggle sidebar explicitly
         }
 
-        // Dynamic window title
+        // Dynamic window title (only emit OS viewport command when changed)
         let title = if self.session.is_connected() {
             let p = self.current_profile();
             format!(
@@ -1465,7 +1844,10 @@ impl SerialBrokerApp {
         } else {
             "SerialBroker".to_string()
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
 
         if !self.focus_mode {
             ui::render_menu_and_tab_bar(ctx, self);
@@ -1527,6 +1909,15 @@ impl Drop for SerialBrokerApp {
 
 impl eframe::App for SerialBrokerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background_results();
+
+        let privilege_busy = matches!(
+            self.dialog,
+            Some(ActiveDialog::PrivilegePrompt {
+                in_progress: true,
+                ..
+            })
+        );
         if !self.paste_queue.is_empty() {
             ctx.request_repaint_after(PASTE_LINE_DELAY);
         } else if self.send_repeat_enabled {
@@ -1534,8 +1925,14 @@ impl eframe::App for SerialBrokerApp {
             let remain = self.next_repeat_at.saturating_duration_since(now);
             let wait = remain.min(frame_interval(self.config.ui.target_fps));
             ctx.request_repaint_after(wait);
-        } else {
+        } else if self.session.is_connected()
+            || !self.toasts.active_toasts().is_empty()
+            || self.port_scan_in_flight
+            || privilege_busy
+        {
             ctx.request_repaint_after(frame_interval(self.config.ui.target_fps));
+        } else {
+            ctx.request_repaint_after(IDLE_REPAINT_INTERVAL);
         }
         self.pump_paste_queue();
         self.pump_repeat_send();
@@ -1548,7 +1945,9 @@ impl eframe::App for SerialBrokerApp {
                 .update(self.session.stats.rx_bytes, self.session.stats.tx_bytes);
         }
 
-        let drained = self.session.drain_events(MAX_EVENTS_PER_FRAME);
+        let drained = self
+            .session
+            .drain_events_budgeted(MAX_EVENTS_PER_FRAME, MAX_BYTES_PER_FRAME);
         for event in drained {
             match event {
                 BrokerEvent::StateChanged(state) => {
@@ -1697,6 +2096,39 @@ impl eframe::App for SerialBrokerApp {
 
         self.render_ui(ctx);
         self.maybe_save_config(false);
+    }
+}
+
+/// Blocking helper executed on a background thread to scan OS ports, permissions, and locks.
+fn run_port_scan_blocking(session_ports: Vec<String>, notify_user: bool) -> PortScanSnapshot {
+    let mut rw_access = HashMap::new();
+    let mut lock_pids = HashMap::new();
+
+    let ports = match scan_os_ports() {
+        Ok(list) => {
+            for p in &list {
+                rw_access.insert(p.port_name.clone(), has_rw_access(Path::new(&p.port_name)));
+                lock_pids.insert(p.port_name.clone(), active_lock_holder_pid(&p.port_name));
+                if let Some(ref st) = p.stable_id {
+                    lock_pids.insert(st.clone(), active_lock_holder_pid(st));
+                }
+            }
+            Ok(list)
+        }
+        Err(e) => Err(e.to_string()),
+    };
+
+    for path in session_ports {
+        lock_pids
+            .entry(path.clone())
+            .or_insert_with(|| active_lock_holder_pid(&path));
+    }
+
+    PortScanSnapshot {
+        ports,
+        rw_access,
+        lock_pids,
+        notify_user,
     }
 }
 

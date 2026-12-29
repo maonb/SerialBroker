@@ -260,4 +260,35 @@ mod tests {
         assert!(!app.terminal_search.open);
         assert!(app.focus_terminal_next_frame);
     }
+
+    #[test]
+    fn test_terminal_visual_rows_and_packet_log_caches_are_zero_copy_when_unchanged() {
+        let mut app = SerialBrokerApp::new_headless(60);
+        app.session
+            .terminal
+            .push_bytes(b"hello world\r\nsecond line");
+
+        let rows1 = app.session.terminal.visual_rows_cached(80, true, true);
+        let rows2 = app.session.terminal.visual_rows_cached(80, true, true);
+        assert!(
+            std::sync::Arc::ptr_eq(&rows1, &rows2),
+            "unchanged visual_rows_cached must reuse the same Arc without reallocating"
+        );
+        assert_eq!(app.session.terminal.max_row_len_cached(), 11);
+
+        app.session.terminal.push_bytes(b"\r\n01234567890123456789");
+        let rows3 = app.session.terminal.visual_rows_cached(80, true, true);
+        assert!(!std::sync::Arc::ptr_eq(&rows1, &rows3));
+        assert_eq!(app.session.terminal.max_row_len_cached(), 20);
+
+        app.session.push_log(GuiLogEntry {
+            seq: 1,
+            text: "RX".to_string(),
+            payload: Some(Bytes::from_static(b"\xAB\xCD")),
+        });
+        app.display_format = DisplayFormat::Hex;
+        assert_eq!(app.filtered_logs_cached(), &["RX: AB CD".to_string()]);
+        app.session.clear_logs();
+        assert!(app.filtered_logs_cached().is_empty());
+    }
 }

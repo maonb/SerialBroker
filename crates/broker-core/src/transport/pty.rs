@@ -182,6 +182,27 @@ fn set_nonblocking(fd: RawFd) -> Result<(), BrokerError> {
     Ok(())
 }
 
+/// Maximum time to wait for a PTY slave consumer to drain kernel buffers before
+/// dropping an RX chunk under backpressure (prevents permanent bridge/shutdown hangs
+/// when no external app is reading the PTY slave).
+#[cfg(unix)]
+const PTY_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[cfg(unix)]
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() {
+            return;
+        }
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
 #[cfg(unix)]
 async fn run_pty_bridge(
     master_fd: OwnedFd,
@@ -190,6 +211,9 @@ async fn run_pty_bridge(
     read_only: bool,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    if *shutdown_rx.borrow() {
+        return Ok(());
+    }
     // SAFETY: `master_fd` is an OwnedFd exclusively owned by this AsyncFd.
     let async_fd = unsafe { AsyncFd::register(master_fd) }?;
     let mut subscriber = handle.subscribe();
@@ -197,15 +221,16 @@ async fn run_pty_bridge(
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                break;
             }
             event = subscriber.recv() => {
                 let Some(event) = event else { break; };
                 if let BrokerEvent::RxData { payload, .. } = event {
-                    write_all_async(&async_fd, &payload).await?;
+                    if write_bounded_async(&async_fd, &payload, &mut shutdown_rx).await? {
+                        break;
+                    }
                 }
             }
             guard_res = async_fd.readable() => {
@@ -225,7 +250,10 @@ async fn run_pty_bridge(
                     }
                 }) {
                     Ok(Ok(0)) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+                        }
                     }
                     Ok(Ok(n)) => {
                         if !read_only {
@@ -238,7 +266,10 @@ async fn run_pty_bridge(
                     }
                     Ok(Err(e)) if e.raw_os_error() == Some(libc::EIO) => {
                         // Transient EIO if a slave closed; standby slave keeps PTY alive
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                        }
                     }
                     Ok(Err(e)) => return Err(e),
                     Err(_would_block) => continue,
@@ -250,10 +281,28 @@ async fn run_pty_bridge(
     Ok(())
 }
 
+/// Write `data` to the PTY master without ever hanging on a full kernel buffer or
+/// stalling shutdown. Returns `Ok(true)` if shutdown was requested during the write.
 #[cfg(unix)]
-async fn write_all_async(async_fd: &AsyncFd<OwnedFd>, mut data: &[u8]) -> io::Result<()> {
+async fn write_bounded_async(
+    async_fd: &AsyncFd<OwnedFd>,
+    mut data: &[u8],
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> io::Result<bool> {
+    let deadline = tokio::time::Instant::now() + PTY_WRITE_TIMEOUT;
     while !data.is_empty() {
-        let mut guard = async_fd.writable().await?;
+        let mut guard = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown_rx) => return Ok(true),
+            _ = tokio::time::sleep_until(deadline) => {
+                tracing::debug!(
+                    dropped_bytes = data.len(),
+                    "PTY kernel buffer full (no active reader); dropping RX chunk"
+                );
+                return Ok(false);
+            }
+            res = async_fd.writable() => res?,
+        };
         match guard.try_io(|inner| {
             let n = unsafe {
                 libc::write(
@@ -275,7 +324,7 @@ async fn write_all_async(async_fd: &AsyncFd<OwnedFd>, mut data: &[u8]) -> io::Re
             Err(_would_block) => continue,
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(all(test, unix))]
@@ -339,6 +388,62 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = bridge.task.await;
+        let _ = std::fs::remove_file(&sym_path);
+        let _ = handle.shutdown().await;
+        let _ = engine_task.await;
+    }
+
+    #[tokio::test]
+    async fn unix_pty_shutdown_never_hangs_when_no_reader_drains_buffer() {
+        let mock_cfg = MockSerialConfig {
+            port_name: "mock-pty-full".to_string(),
+            baud_rate: 115_200,
+            loopback: false,
+            rx_buffer_capacity: 128 * 1024,
+            ..MockSerialConfig::default()
+        };
+        let (driver, mock_handle) = MockSerialDriver::pair(mock_cfg).unwrap();
+        let port_cfg = PortConfig {
+            port_name: "mock-pty-full".to_string(),
+            ..PortConfig::default()
+        };
+        let (handle, engine_task) =
+            BrokerEngine::spawn(port_cfg, driver, ReconnectPolicy::default()).unwrap();
+
+        let sym_path =
+            std::env::temp_dir().join(format!("sb-ttyV-full-test-{}", std::process::id()));
+        let spec = VirtualPortSpec {
+            id: "pty-full-test".to_string(),
+            kind: VirtualPortKind::UnixPty {
+                symlink_path: Some(sym_path.display().to_string()),
+            },
+            read_only: false,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let bridge = spawn_unix_pty(
+            spec,
+            Some(sym_path.display().to_string()),
+            handle.clone(),
+            shutdown_rx,
+        )
+        .expect("PTY bridge should start");
+
+        // Flood >64 KB with NO reader attached to fill the kernel PTY buffer completely.
+        let chunk = vec![b'A'; 4096];
+        for _ in 0..20 {
+            let _ = mock_handle.inject_rx(&chunk);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        // Shutdown must complete promptly without deadlocking on the full PTY buffer.
+        let _ = shutdown_tx.send(true);
+        let join_res =
+            tokio::time::timeout(std::time::Duration::from_millis(500), bridge.task).await;
+        assert!(
+            join_res.is_ok(),
+            "PTY bridge must shut down cleanly even when no reader is draining the slave"
+        );
+
         let _ = std::fs::remove_file(&sym_path);
         let _ = handle.shutdown().await;
         let _ = engine_task.await;

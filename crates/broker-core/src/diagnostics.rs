@@ -181,71 +181,79 @@ fn check_cache_dir_writable() -> DiagnosticCheck {
 }
 
 fn check_session_lock() -> DiagnosticCheck {
-    let lock_path = default_cache_dir().join("session.lock");
+    let cache_dir = default_cache_dir();
+    let entries = match fs::read_dir(&cache_dir) {
+        Ok(rd) => rd,
+        Err(_) => {
+            return DiagnosticCheck {
+                name: "session_lock".to_string(),
+                severity: DiagnosticSeverity::Ok,
+                detail: "No active session lock found".to_string(),
+                remediation: None,
+            };
+        }
+    };
 
-    if !lock_path.exists() {
-        return DiagnosticCheck {
-            name: "session_lock".to_string(),
-            severity: DiagnosticSeverity::Ok,
-            detail: "No active session lock found".to_string(),
-            remediation: None,
+    let mut active_locks: Vec<String> = Vec::new();
+    let mut stale_locks: Vec<String> = Vec::new();
+    let mut corrupt_locks: Vec<String> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
         };
+        if !fname.starts_with("session") || !fname.ends_with(".lock") {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            corrupt_locks.push(fname.to_string());
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<LockMetadata>(&content) else {
+            corrupt_locks.push(fname.to_string());
+            continue;
+        };
+        if meta.pid != 0 && is_process_alive(meta.pid) {
+            active_locks.push(format!("pid {} ({})", meta.pid, meta.port_name));
+        } else {
+            stale_locks.push(format!("pid {} ({})", meta.pid, meta.port_name));
+        }
     }
 
-    // Try to read and parse the lock metadata.
-    let content = match fs::read_to_string(&lock_path) {
-        Ok(c) => c,
-        Err(e) => {
-            return DiagnosticCheck {
-                name: "session_lock".to_string(),
-                severity: DiagnosticSeverity::Warn,
-                detail: format!(
-                    "Session lock exists at {} but cannot be read: {e}",
-                    lock_path.display()
-                ),
-                remediation: Some(
-                    "Check file permissions or remove the stale lock file".to_string(),
-                ),
-            };
+    if !stale_locks.is_empty() || !corrupt_locks.is_empty() {
+        let mut parts = Vec::new();
+        if !stale_locks.is_empty() {
+            parts.push(format!("stale: {}", stale_locks.join(", ")));
         }
-    };
-
-    let meta: LockMetadata = match serde_json::from_str(&content) {
-        Ok(m) => m,
-        Err(e) => {
-            return DiagnosticCheck {
-                name: "session_lock".to_string(),
-                severity: DiagnosticSeverity::Warn,
-                detail: format!(
-                    "Session lock at {} has invalid metadata: {e}",
-                    lock_path.display()
-                ),
-                remediation: Some(
-                    "Remove the corrupt lock file to allow a new session".to_string(),
-                ),
-            };
+        if !corrupt_locks.is_empty() {
+            parts.push(format!("corrupt: {}", corrupt_locks.join(", ")));
         }
-    };
-
-    if is_process_alive(meta.pid) {
+        if !active_locks.is_empty() {
+            parts.push(format!("active: {}", active_locks.join(", ")));
+        }
+        DiagnosticCheck {
+            name: "session_lock".to_string(),
+            severity: DiagnosticSeverity::Warn,
+            detail: format!("Session lock issue(s): {}", parts.join("; ")),
+            remediation: Some(
+                "Stale locks are auto-recovered on next launch, or remove them from the cache dir"
+                    .to_string(),
+            ),
+        }
+    } else if !active_locks.is_empty() {
         DiagnosticCheck {
             name: "session_lock".to_string(),
             severity: DiagnosticSeverity::Info,
-            detail: format!(
-                "Active session lock held by pid {} on port {}",
-                meta.pid, meta.port_name
-            ),
+            detail: format!("Active session lock(s): {}", active_locks.join(", ")),
             remediation: None,
         }
     } else {
         DiagnosticCheck {
             name: "session_lock".to_string(),
-            severity: DiagnosticSeverity::Warn,
-            detail: format!(
-                "Stale session lock from pid {} (port {}) — process is no longer running",
-                meta.pid, meta.port_name
-            ),
-            remediation: Some("Remove the stale lock file to allow a new session".to_string()),
+            severity: DiagnosticSeverity::Ok,
+            detail: "No active session lock found".to_string(),
+            remediation: None,
         }
     }
 }

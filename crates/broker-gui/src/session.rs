@@ -39,25 +39,50 @@ pub enum DisplayFormat {
     Ascii,
 }
 
+/// Maximum shutdown wait per UI teardown call so UI actions never hang.
+const UI_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Format payload bytes according to the specified display format.
 pub fn format_payload(bytes: &[u8], fmt: DisplayFormat) -> String {
     match fmt {
         DisplayFormat::Raw => String::from_utf8_lossy(bytes).into_owned(),
-        DisplayFormat::Hex => bytes
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect::<Vec<_>>()
-            .join(" "),
-        DisplayFormat::Ascii => bytes
-            .iter()
-            .map(|&b| {
-                if (0x20..=0x7E).contains(&b) || b == b'\r' || b == b'\n' || b == b'\t' {
-                    b as char
-                } else {
-                    '.'
+        DisplayFormat::Hex => {
+            if bytes.is_empty() {
+                return String::new();
+            }
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            let mut out = String::with_capacity(bytes.len() * 3 - 1);
+            for (i, &b) in bytes.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
                 }
-            })
-            .collect(),
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+            out
+        }
+        DisplayFormat::Ascii => {
+            let mut out = String::with_capacity(bytes.len());
+            for &b in bytes {
+                if (0x20..=0x7E).contains(&b) || b == b'\r' || b == b'\n' || b == b'\t' {
+                    out.push(b as char);
+                } else {
+                    out.push('.');
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Format payload bytes truncated to `max_bytes` for Packet Log display without huge allocations.
+pub fn format_payload_bounded(bytes: &[u8], fmt: DisplayFormat, max_bytes: usize) -> String {
+    if bytes.len() <= max_bytes {
+        format_payload(bytes, fmt)
+    } else {
+        let mut s = format_payload(&bytes[..max_bytes], fmt);
+        s.push_str(&format!(" ... (+{} B)", bytes.len() - max_bytes));
+        s
     }
 }
 
@@ -90,6 +115,7 @@ pub struct ConnectionSession {
     pub throughput: ThroughputTracker,
     pub terminal: TerminalBuffer,
     pub logs: VecDeque<GuiLogEntry>,
+    pub logs_revision: u64,
     pub vport_states: HashMap<String, VirtualPortRuntime>,
     pub handle: Option<BrokerHandle>,
     pub subscriber: Option<BrokerSubscriber>,
@@ -117,6 +143,7 @@ impl ConnectionSession {
             throughput: ThroughputTracker::new(),
             terminal: TerminalBuffer::new(),
             logs: VecDeque::with_capacity(MAX_GUI_LOG_ENTRIES),
+            logs_revision: 0,
             vport_states: HashMap::new(),
             handle: None,
             subscriber: None,
@@ -175,6 +202,13 @@ impl ConnectionSession {
             self.logs.pop_front();
         }
         self.logs.push_back(entry);
+        self.logs_revision = self.logs_revision.wrapping_add(1);
+    }
+
+    /// Clear all packet log entries and bump `logs_revision`.
+    pub fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.logs_revision = self.logs_revision.wrapping_add(1);
     }
 
     /// Connect to the configured serial port (or mock loopback driver) and start `BrokerEngine`.
@@ -253,18 +287,31 @@ impl ConnectionSession {
         let task = self.engine_task.take();
 
         if let Some(rt) = rt {
-            for server in servers {
-                rt.block_on(server.shutdown());
+            if !servers.is_empty() {
+                rt.block_on(async {
+                    let mut set = tokio::task::JoinSet::new();
+                    for server in servers {
+                        set.spawn(async move {
+                            let _ =
+                                tokio::time::timeout(UI_SHUTDOWN_TIMEOUT, server.shutdown()).await;
+                        });
+                    }
+                    let _ = tokio::time::timeout(UI_SHUTDOWN_TIMEOUT, async {
+                        while set.join_next().await.is_some() {}
+                    })
+                    .await;
+                    set.abort_all();
+                });
             }
             if let Some(handle) = handle {
                 let _ = rt.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(2), handle.shutdown()).await
+                    tokio::time::timeout(UI_SHUTDOWN_TIMEOUT, handle.shutdown()).await
                 });
             }
             if let Some(task) = task {
                 let abort_handle = task.abort_handle();
                 if rt
-                    .block_on(async { tokio::time::timeout(Duration::from_secs(2), task).await })
+                    .block_on(async { tokio::time::timeout(UI_SHUTDOWN_TIMEOUT, task).await })
                     .is_err()
                 {
                     abort_handle.abort();
@@ -352,7 +399,7 @@ impl ConnectionSession {
         };
 
         if let Err(err) = handle.try_send_command(BrokerCommand::AddVirtualPort(spec.clone())) {
-            rt.block_on(server.shutdown());
+            let _ = rt.block_on(tokio::time::timeout(UI_SHUTDOWN_TIMEOUT, server.shutdown()));
             self.vport_states
                 .insert(spec.id.clone(), VirtualPortRuntime::Error(err.to_string()));
             return Err(err);
@@ -378,7 +425,7 @@ impl ConnectionSession {
         if let Some(pos) = self.ipc_servers.iter().position(|s| s.spec().id == id) {
             let server = self.ipc_servers.remove(pos);
             if let Some(rt) = rt {
-                rt.block_on(server.shutdown());
+                let _ = rt.block_on(tokio::time::timeout(UI_SHUTDOWN_TIMEOUT, server.shutdown()));
             }
             removed = true;
             // Only notify the engine when this vport was actually active,
@@ -443,18 +490,37 @@ impl ConnectionSession {
         Ok(bytes.len())
     }
 
-    /// Drain up to `max_events` from the subscriber non-blockingly.
-    pub fn drain_events(&mut self, max_events: usize) -> Vec<BrokerEvent> {
+    /// Drain up to `max_events` (and `max_rx_bytes` of RX/TX payload) non-blockingly so
+    /// high-throughput UART bursts never stall a single GUI frame.
+    pub fn drain_events_budgeted(
+        &mut self,
+        max_events: usize,
+        max_rx_bytes: usize,
+    ) -> Vec<BrokerEvent> {
         let mut drained = Vec::new();
+        let mut bytes_budget = 0usize;
         if let Some(mut subscriber) = self.subscriber.take() {
-            while drained.len() < max_events {
+            while drained.len() < max_events && bytes_budget < max_rx_bytes {
                 match subscriber.try_recv() {
-                    Some(event) => drained.push(event),
+                    Some(event) => {
+                        if let BrokerEvent::RxData { ref payload, .. }
+                        | BrokerEvent::TxData { ref payload, .. } = event
+                        {
+                            bytes_budget = bytes_budget.saturating_add(payload.len());
+                        }
+                        drained.push(event);
+                    }
                     None => break,
                 }
             }
             self.subscriber = Some(subscriber);
         }
         drained
+    }
+
+    /// Drain up to `max_events` from the subscriber non-blockingly.
+    #[allow(dead_code)]
+    pub fn drain_events(&mut self, max_events: usize) -> Vec<BrokerEvent> {
+        self.drain_events_budgeted(max_events, usize::MAX)
     }
 }

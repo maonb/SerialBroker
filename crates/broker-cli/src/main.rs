@@ -229,22 +229,60 @@ async fn command_up(args: UpArgs) -> Result<ExitCode, BrokerError> {
     );
 
     let transport = TokioSerialTransport::open(cfg.clone())?;
-    let (handle, join_handle) = BrokerEngine::spawn(cfg, transport, ReconnectPolicy::default())?;
+    let (handle, mut join_handle) =
+        BrokerEngine::spawn(cfg, transport, ReconnectPolicy::default())?;
 
-    println!("serialbroker up: engine spawned, waiting for ctrl-c...");
-    tokio::signal::ctrl_c()
-        .await
-        .map_err(|e| BrokerError::Transport(format!("ctrl-c handler error: {e}")))?;
+    println!("serialbroker up: engine spawned, waiting for shutdown signal...");
+    let engine_exited_early = tokio::select! {
+        res = &mut join_handle => {
+            res.map_err(|e| BrokerError::Transport(format!("engine join error: {e}")))?
+                .map_err(|e| BrokerError::Transport(format!("engine error: {e}")))?;
+            true
+        }
+        sig = wait_for_shutdown_signal() => {
+            sig?;
+            false
+        }
+    };
 
-    handle.shutdown().await?;
-    join_handle
-        .await
-        .map_err(|e| BrokerError::Transport(format!("engine join error: {e}")))?
-        .map_err(|e| BrokerError::Transport(format!("engine error: {e}")))?;
+    if !engine_exited_early {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle.shutdown()).await;
+        let abort_handle = join_handle.abort_handle();
+        match tokio::time::timeout(Duration::from_secs(3), join_handle).await {
+            Ok(res) => {
+                res.map_err(|e| BrokerError::Transport(format!("engine join error: {e}")))?
+                    .map_err(|e| BrokerError::Transport(format!("engine error: {e}")))?;
+            }
+            Err(_) => {
+                abort_handle.abort();
+                eprintln!("warning: broker engine did not stop within 3s; forced abort");
+            }
+        }
+    }
 
     drop(guard);
     println!("serialbroker up: shutdown complete");
     Ok(ExitCode::SUCCESS)
+}
+
+async fn wait_for_shutdown_signal() -> Result<(), BrokerError> {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|e| BrokerError::Transport(format!("SIGTERM handler error: {e}")))?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.map_err(|e| BrokerError::Transport(format!("ctrl-c handler error: {e}")))
+            }
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|e| BrokerError::Transport(format!("ctrl-c handler error: {e}")))
+    }
 }
 
 /// Handle the `list-ports` subcommand.

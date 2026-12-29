@@ -1,6 +1,7 @@
 //! Interactive VT100/ANSI terminal buffer and keyboard encoder for `broker-gui`.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use eframe::egui;
 
@@ -26,6 +27,9 @@ pub const MAX_LINE_COLS: usize = 8192;
 
 /// Maximum parameter buffer length for a single CSI escape sequence.
 pub const MAX_CSI_PARAM_BYTES: usize = 64;
+
+/// Maximum queued terminal query responses (DSR/DA) to enforce bounded memory.
+const MAX_PENDING_RESPONSES: usize = 64;
 
 /// Dark terminal background color.
 pub const TERMINAL_BG: egui::Color32 = egui::Color32::from_rgb(13, 17, 23);
@@ -435,16 +439,39 @@ fn row_trimmed_len(row: &[TermCell]) -> usize {
         .map_or(0, |idx| idx + 1)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnsiState {
     Normal,
     Escape,
     EscCharset,
-    Csi(Vec<u8>),
+    Csi,
     Osc,
     OscEsc,
     StringSeq,
     StringSeqEsc,
+}
+
+#[derive(Debug)]
+struct VisualRowsCache {
+    revision: u64,
+    view_cols: usize,
+    wrap: bool,
+    show_cursor: bool,
+    valid: bool,
+    rows: Arc<[VisualRowSlice]>,
+}
+
+impl Default for VisualRowsCache {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            view_cols: 0,
+            wrap: false,
+            show_cursor: false,
+            valid: false,
+            rows: Arc::from(Vec::new()),
+        }
+    }
 }
 
 /// Bounded VT100/ANSI 2D terminal emulator suitable for serial consoles, shells, and full-screen TUIs (`vi`, `nano`, `htop`, `clear`).
@@ -466,6 +493,8 @@ pub struct TerminalBuffer {
     application_cursor_keys: bool,
     g0_dec_graphics: bool,
     ansi_state: AnsiState,
+    /// Reusable CSI parameter byte buffer (zero allocations per escape sequence).
+    csi_params: Vec<u8>,
     selection: Option<TerminalSelection>,
     /// Trailing incomplete UTF-8 bytes waiting for the next serial read chunk.
     utf8_pending: Vec<u8>,
@@ -475,6 +504,10 @@ pub struct TerminalBuffer {
     revision: u64,
     /// Cumulative number of scrollback lines evicted since creation or last `clear()`.
     evicted_lines: u64,
+    /// Cached `build_visual_rows` output keyed by `(revision, view_cols, wrap, show_cursor)`.
+    visual_rows_cache: VisualRowsCache,
+    /// Cached `max_row_len` keyed by `revision`.
+    max_row_len_cache: Option<(u64, usize)>,
 }
 
 impl Default for TerminalBuffer {
@@ -503,11 +536,14 @@ impl TerminalBuffer {
             application_cursor_keys: false,
             g0_dec_graphics: false,
             ansi_state: AnsiState::Normal,
+            csi_params: Vec::with_capacity(MAX_CSI_PARAM_BYTES),
             selection: None,
             utf8_pending: Vec::with_capacity(4),
             pending_responses: Vec::new(),
             revision: 0,
             evicted_lines: 0,
+            visual_rows_cache: VisualRowsCache::default(),
+            max_row_len_cache: None,
         }
     }
 
@@ -597,10 +633,13 @@ impl TerminalBuffer {
         self.application_cursor_keys = false;
         self.g0_dec_graphics = false;
         self.ansi_state = AnsiState::Normal;
+        self.csi_params.clear();
         self.selection = None;
         self.utf8_pending.clear();
         self.pending_responses.clear();
         self.evicted_lines = 0;
+        self.visual_rows_cache.valid = false;
+        self.max_row_len_cache = None;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -749,6 +788,64 @@ impl TerminalBuffer {
             max_len = max_len.max(self.row_len(row));
         }
         max_len
+    }
+
+    /// O(1) cached maximum character width across all scrollback and visible screen rows.
+    pub fn max_row_len_cached(&mut self) -> usize {
+        if let Some((rev, len)) = self.max_row_len_cache {
+            if rev == self.revision {
+                return len;
+            }
+        }
+        let len = self.max_row_len();
+        self.max_row_len_cache = Some((self.revision, len));
+        len
+    }
+
+    /// O(1) fast check for whether any non-whitespace terminal output exists.
+    pub fn has_non_empty_content(&self) -> bool {
+        if self.in_alt_screen || !self.lines.is_empty() {
+            return true;
+        }
+        let visible = self.primary.visible_row_count();
+        if visible > 1 {
+            return true;
+        }
+        self.primary
+            .cells
+            .first()
+            .is_some_and(|row| row.iter().any(|c| !c.ch.is_whitespace()))
+    }
+
+    /// Cached visual row slices (recomputed only when `revision`, `view_cols`, `wrap`, or
+    /// `show_cursor` changes). Returns a cheap `Arc` handle so 60 FPS rendering does zero
+    /// per-frame allocation or copying.
+    pub fn visual_rows_cached(
+        &mut self,
+        view_cols: usize,
+        wrap: bool,
+        show_cursor: bool,
+    ) -> Arc<[VisualRowSlice]> {
+        let effective_wrap = wrap && !self.in_alt_screen;
+        if self.visual_rows_cache.valid
+            && self.visual_rows_cache.revision == self.revision
+            && self.visual_rows_cache.view_cols == view_cols
+            && self.visual_rows_cache.wrap == effective_wrap
+            && self.visual_rows_cache.show_cursor == show_cursor
+        {
+            return Arc::clone(&self.visual_rows_cache.rows);
+        }
+        let rows: Arc<[VisualRowSlice]> =
+            Arc::from(self.build_visual_rows(view_cols, wrap, show_cursor));
+        self.visual_rows_cache = VisualRowsCache {
+            revision: self.revision,
+            view_cols,
+            wrap: effective_wrap,
+            show_cursor,
+            valid: true,
+            rows: Arc::clone(&rows),
+        };
+        rows
     }
 
     /// Build visual row slices for either soft-wrapped display (`wrap == true`) or
@@ -1106,31 +1203,6 @@ impl TerminalBuffer {
         let row = slice.logical_row;
         let sb_len = self.scrollback_offset();
 
-        let row_cells: Vec<TermCell> = if row < sb_len {
-            let mut cells = Vec::with_capacity(self.lines[row].char_len);
-            for span in &self.lines[row].spans {
-                for ch in span.text.chars() {
-                    cells.push(TermCell {
-                        ch,
-                        fg: span.fg,
-                        bg: span.bg,
-                        bold: false,
-                        dim: false,
-                        underline: span.underline,
-                        inverse: false,
-                    });
-                }
-            }
-            cells
-        } else {
-            let screen_row = row - sb_len;
-            self.active_screen()
-                .cells
-                .get(screen_row)
-                .cloned()
-                .unwrap_or_default()
-        };
-
         let is_cursor_row = if row >= sb_len && show_cursor && self.cursor_visible {
             (row - sb_len) == self.active_screen().cursor_row
         } else {
@@ -1149,7 +1221,20 @@ impl TerminalBuffer {
             None
         };
 
-        let trimmed_len = row_trimmed_len(&row_cells);
+        let screen_row_slice: Option<&[TermCell]> = if row >= sb_len {
+            self.active_screen()
+                .cells
+                .get(row - sb_len)
+                .map(|v| v.as_slice())
+        } else {
+            None
+        };
+
+        let trimmed_len = if row < sb_len {
+            self.lines[row].char_len
+        } else {
+            screen_row_slice.map_or(0, row_trimmed_len)
+        };
         let full_display_len = match cursor_col {
             Some(c) => trimmed_len.max(c + 1),
             None => trimmed_len,
@@ -1161,6 +1246,38 @@ impl TerminalBuffer {
         if col_start >= col_end {
             return job;
         }
+
+        // For scrollback rows, materialize ONLY the visible `[col_start..col_end)` window
+        // (typically ~80-160 chars) instead of expanding an entire 8192-char line.
+        let scrollback_window: Vec<TermCell> = if row < sb_len {
+            let mut cells = Vec::with_capacity(col_end - col_start);
+            let mut cur_col = 0usize;
+            for span in &self.lines[row].spans {
+                if cur_col >= col_end {
+                    break;
+                }
+                for ch in span.text.chars() {
+                    if cur_col >= col_end {
+                        break;
+                    }
+                    if cur_col >= col_start {
+                        cells.push(TermCell {
+                            ch,
+                            fg: span.fg,
+                            bg: span.bg,
+                            bold: false,
+                            dim: false,
+                            underline: span.underline,
+                            inverse: false,
+                        });
+                    }
+                    cur_col += 1;
+                }
+            }
+            cells
+        } else {
+            Vec::new()
+        };
 
         let active_match_idx = search.and_then(|s| s.active_match);
         let (row_match_slice, row_match_base): (&[SearchMatch], usize) = match search {
@@ -1181,7 +1298,7 @@ impl TerminalBuffer {
             match_cursor += 1;
         }
 
-        let mut run_text = String::new();
+        let mut run_text = String::with_capacity(col_end - col_start);
         let mut run_fg = TERMINAL_FG;
         let mut run_bg = egui::Color32::TRANSPARENT;
         let mut run_underline = false;
@@ -1200,7 +1317,14 @@ impl TerminalBuffer {
                 }
             });
 
-            let cell = row_cells.get(col).copied().unwrap_or_default();
+            let cell = if let Some(s_row) = screen_row_slice {
+                s_row.get(col).copied().unwrap_or_default()
+            } else {
+                scrollback_window
+                    .get(col - col_start)
+                    .copied()
+                    .unwrap_or_default()
+            };
             let (base_fg, base_bg) = cell.effective_colors();
             let is_cursor = cursor_col == Some(col);
             let is_selected = sel_range.is_some_and(|(s, e)| col >= s && col < e);
@@ -1487,7 +1611,10 @@ impl TerminalBuffer {
                 c => self.write_printable(c),
             },
             AnsiState::Escape => match ch {
-                '[' => self.ansi_state = AnsiState::Csi(Vec::new()),
+                '[' => {
+                    self.csi_params.clear();
+                    self.ansi_state = AnsiState::Csi;
+                }
                 ']' => self.ansi_state = AnsiState::Osc,
                 'P' | '^' | '_' | 'X' => self.ansi_state = AnsiState::StringSeq,
                 '(' | ')' | '*' | '+' => self.ansi_state = AnsiState::EscCharset,
@@ -1511,16 +1638,22 @@ impl TerminalBuffer {
                 }
                 self.ansi_state = AnsiState::Normal;
             }
-            AnsiState::Csi(mut params) => {
+            AnsiState::Csi => {
                 if ch == '\x1b' {
+                    self.csi_params.clear();
                     self.ansi_state = AnsiState::Escape;
                 } else if ('@'..='~').contains(&ch) {
-                    self.execute_csi(&params, ch);
+                    let mut params = [0u8; MAX_CSI_PARAM_BYTES];
+                    let len = self.csi_params.len().min(MAX_CSI_PARAM_BYTES);
+                    params[..len].copy_from_slice(&self.csi_params[..len]);
+                    self.csi_params.clear();
+                    self.execute_csi(&params[..len], ch);
                     self.ansi_state = AnsiState::Normal;
-                } else if params.len() < MAX_CSI_PARAM_BYTES && ch.is_ascii() {
-                    params.push(ch as u8);
-                    self.ansi_state = AnsiState::Csi(params);
+                } else if self.csi_params.len() < MAX_CSI_PARAM_BYTES && ch.is_ascii() {
+                    self.csi_params.push(ch as u8);
+                    self.ansi_state = AnsiState::Csi;
                 } else {
+                    self.csi_params.clear();
                     self.ansi_state = AnsiState::Normal;
                 }
             }
@@ -1567,16 +1700,17 @@ impl TerminalBuffer {
             return;
         }
 
-        let nums: Vec<usize> = if cleaned.is_empty() {
-            Vec::new()
-        } else {
-            cleaned
-                .split(';')
-                .map(|p| p.parse::<usize>().unwrap_or(0))
-                .collect()
-        };
-        let p0 = nums.first().copied().unwrap_or(0);
-        let p1 = nums.get(1).copied().unwrap_or(0);
+        let mut p0 = 0usize;
+        let mut p1 = 0usize;
+        if !cleaned.is_empty() {
+            let mut parts = cleaned.split(';');
+            if let Some(a) = parts.next() {
+                p0 = a.parse::<usize>().unwrap_or(0);
+            }
+            if let Some(b) = parts.next() {
+                p1 = b.parse::<usize>().unwrap_or(0);
+            }
+        }
 
         match final_byte {
             'm' => self.execute_sgr(cleaned),
@@ -1848,16 +1982,16 @@ impl TerminalBuffer {
             's' => self.save_cursor(),
             'u' => self.restore_cursor(),
             'n' => match p0 {
-                5 => self.pending_responses.push(b"\x1b[0n".to_vec()),
+                5 => self.push_response(b"\x1b[0n".to_vec()),
                 6 => {
                     let s = self.active_screen();
                     let resp = format!("\x1b[{};{}R", s.cursor_row + 1, s.cursor_col + 1);
-                    self.pending_responses.push(resp.into_bytes());
+                    self.push_response(resp.into_bytes());
                 }
                 _ => {}
             },
             'c' if p0 == 0 => {
-                self.pending_responses.push(b"\x1b[?1;2c".to_vec());
+                self.push_response(b"\x1b[?1;2c".to_vec());
             }
             _ => {}
         }
@@ -1903,15 +2037,27 @@ impl TerminalBuffer {
         }
     }
 
+    fn push_response(&mut self, resp: Vec<u8>) {
+        if self.pending_responses.len() < MAX_PENDING_RESPONSES {
+            self.pending_responses.push(resp);
+        }
+    }
+
     fn execute_sgr(&mut self, cleaned: &str) {
         if cleaned.is_empty() {
             self.reset_sgr();
             return;
         }
-        let parts: Vec<u16> = cleaned
-            .split([';', ':'])
-            .map(|p| p.parse::<u16>().unwrap_or(0))
-            .collect();
+        let mut parts = [0u16; 16];
+        let mut count = 0usize;
+        for p in cleaned.split([';', ':']) {
+            if count >= parts.len() {
+                break;
+            }
+            parts[count] = p.parse::<u16>().unwrap_or(0);
+            count += 1;
+        }
+        let parts = &parts[..count];
         let mut i = 0;
         while i < parts.len() {
             match parts[i] {

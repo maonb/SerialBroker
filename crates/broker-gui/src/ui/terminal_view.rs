@@ -8,7 +8,6 @@ use crate::terminal::{
     TerminalBuffer, TerminalInputAction, TrailingSelectionFill, VisualRowSlice, MAX_TERM_COLS,
     MAX_TERM_ROWS, MIN_TERM_COLS, MIN_TERM_ROWS, SELECTION_BG, TERMINAL_BG, TERMINAL_FG,
 };
-use broker_core::platform::active_lock_holder_pid;
 use eframe::egui;
 
 /// Render the central workspace (Welcome view or live VT100 terminal).
@@ -84,7 +83,13 @@ fn render_welcome_view(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
                         if ui.button(&sess.name).clicked() {
                             connect_session_idx = Some(idx);
                         }
-                        if let Some(pid) = active_lock_holder_pid(sess.effective_port_path()) {
+                        let lock_pid = sess
+                            .stable_id
+                            .as_deref()
+                            .filter(|_| sess.prefer_stable_id)
+                            .and_then(|st| app.cached_lock_holder_pid(st))
+                            .or_else(|| app.cached_lock_holder_pid(&sess.port_path));
+                        if let Some(pid) = lock_pid {
                             if pid != std::process::id() {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(210, 153, 34),
@@ -233,7 +238,7 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         (rounded_w, rounded_h)
     });
     let total_logical_rows = app.session.terminal.line_count().max(1);
-    let max_line_cols = app.session.terminal.max_row_len();
+    let max_line_cols = app.session.terminal.max_row_len_cached();
     let in_alt_screen = app.session.terminal.in_alt_screen();
     let effective_wrap = app.config.ui.terminal_wrap && !in_alt_screen;
     let line_ending: LineEnding = app.current_profile().line_ending.into();
@@ -334,10 +339,11 @@ fn render_terminal_pane(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut Serial
         app.sync_terminal_search(true);
     }
 
-    let visual_rows = app
-        .session
-        .terminal
-        .build_visual_rows(view_cols, effective_wrap, is_focused);
+    // O(1) cached Arc<[VisualRowSlice]> when terminal content and viewport layout are unchanged.
+    let visual_rows =
+        app.session
+            .terminal
+            .visual_rows_cached(view_cols, effective_wrap, is_focused);
     let total_visual_rows = visual_rows.len().max(1);
     let search_highlight = if app.terminal_search.open && !app.terminal_search.matches.is_empty() {
         Some(SearchHighlight {
