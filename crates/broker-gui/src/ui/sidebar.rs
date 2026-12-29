@@ -77,10 +77,22 @@ fn rail_button(
     }
 }
 
+fn sidebar_close_button(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
+    if ui
+        .small_button("×")
+        .on_hover_text("Close Sidebar (Ctrl+B)")
+        .clicked()
+    {
+        app.config.ui.sidebar_open = false;
+        app.mark_config_dirty();
+    }
+}
+
 fn render_sessions_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
     ui.horizontal(|ui| {
         ui.heading("Sessions");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            sidebar_close_button(ui, app);
             if ui.button("+ New").clicked() {
                 app.pending_command = Some(GuiCommand::NewSession);
             }
@@ -256,6 +268,7 @@ fn render_ports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
     ui.horizontal(|ui| {
         ui.heading("Ports");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            sidebar_close_button(ui, app);
             if ui.button("Refresh").clicked() {
                 app.refresh_ports();
             }
@@ -324,6 +337,7 @@ fn render_vports_pane(ui: &mut egui::Ui, app: &mut SerialBrokerApp) {
     ui.horizontal(|ui| {
         ui.heading("Virtual Ports");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            sidebar_close_button(ui, app);
             if ui.button("+ Add").clicked() {
                 let tcp_port = app.suggest_free_tcp_port();
                 let slug = session_vport_slug(app.current_profile());
