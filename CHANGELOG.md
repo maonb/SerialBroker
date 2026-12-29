@@ -4,6 +4,24 @@ All notable changes to SerialBroker are documented in this file following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9] - 2026-12-29
+
+### Fixed
+- **Zero-hang transport & engine hardening (`broker-core`)**:
+  - Added bounded PTY write timeouts (50 ms) with shutdown-prioritized `select!` so unread/paused PTY slaves never deadlock bridge teardown or GUI disconnect.
+  - Propagated `IpcServer` shutdown signals into active TCP/Unix client streams with bounded write/teardown timeouts, `try_send_command` TX backpressure, and `MAX_IPC_CLIENTS` (64) semaphore caps.
+  - Hardened RFC2217 client tasks against slow-reader stalls (`try_send` RX backpressure, 2 s write timeout, bounded task teardown) to prevent `BusyGuard` lockouts.
+  - Added 5 s serial write timeout, non-resetting reconnect backoff timer (`tokio::pin!`), and full command handling while disconnected in `BrokerEngine`.
+  - Updated `diagnostics::check_session_lock` to scan per-port `session-*.lock` files accurately.
+- **Zero-freeze UI & 60 FPS hot-path optimizations (`broker-gui`)**:
+  - Moved `sudo`/`pkexec` privilege escalation, 2-second hotplug port/permission/lock scans, debounced atomic `gui.json` saves (`fsync`), and diagnostic bundle exports off the UI main thread.
+  - Eliminated per-frame filesystem/socket syscalls across `sidebar`, `terminal_view`, and `dialogs` using background caches, throttled vport conflict checks, and deduplicated viewport title updates.
+  - Added O(1) `Arc<[VisualRowSlice]>` and `max_row_len` caches, zero-allocation CSI/SGR parsing, visible-window scrollback layout slicing, bounded per-frame byte draining (`128 KB`), bounded paste/response queues, throttled live search re-indexing, cached/virtualized Packet Log with fast hex lookup, and concurrent 500 ms bounded virtual-port shutdown.
+  - Lowered idle disconnected repaint rate to 250 ms to keep idle CPU near zero.
+- **CLI & TUI runtime reliability (`broker-cli`, `broker-tui`)**:
+  - Added `SIGTERM` handling, early engine exit detection, and bounded 3 s shutdown timeouts in `broker-cli`.
+  - Moved blocking `crossterm` polling off Tokio workers, fixed raw-mode `Ctrl+C`, bounded event draining per tick, and switched to lock-free `stats_snapshot()` in `broker-tui`.
+
 ## [0.1.8] - 2026-12-27
 
 ### Added

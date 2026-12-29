@@ -1,3 +1,17 @@
+serialbroker (0.1.9-1) unstable; urgency=medium
+
+  * Harden broker-core transports (PTY, TCP/Unix IPC, RFC2217) and engine
+    with bounded write/teardown timeouts, shutdown propagation, and client
+    concurrency limits to prevent hangs and deadlocks.
+  * Move GUI privilege escalation, hotplug port/lock scanning, atomic config
+    saves, and diagnostic exports off the UI thread; eliminate per-frame
+    syscalls and optimize terminal/Packet Log rendering for smooth 60 FPS.
+  * Harden broker-cli (SIGTERM, early exit detection, bounded shutdown) and
+    broker-tui (non-blocking input thread, raw-mode Ctrl+C, bounded drain).
+  * Fix diagnostics session lock check to inspect per-port session-*.lock files.
+
+ -- MaoNB <nguyenbamao1999@gmail.com>  Tue, 29 Dec 2026 10:10:00 +0700
+
 serialbroker (0.1.8-1) unstable; urgency=medium
 
   * Add in-terminal search (Ctrl+F) with live match highlighting in GUI.
